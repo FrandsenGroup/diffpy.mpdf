@@ -119,7 +119,7 @@ class MPDFcalculator:
                         correlation length; more accurate (especially for very
                         short correlation lengths) but slower (especially if
                         rmax is beyond ~30 A)
-                'auto'; simple method is chosen if xi <= 5 A, full otherwise
+                'auto'; full method is chosen if xi <= 5 A, simple otherwise
                 Note that any other option will be converted to 'simple'
             linearTermMethod (string): determines how the calculation will
                 handle the linear term present for magnetic structures with a net
@@ -138,6 +138,9 @@ class MPDFcalculator:
         Returns: numpy array giving the r grid of the calculation, as well as
             one or both of the mPDF quantities.
         """
+        if not hasattr(self.magstruc, 'atoms'):
+            raise ValueError('MPDFcalculator.magstruc must be set to a '
+                             'MagStructure before calling calc().')
         peakWidth = np.sqrt(self.magstruc.Uiso)
         if correlationMethod not in ['simple', 'full', 'auto']:
             correlationMethod = 'simple'  # convert non-standard inputs to simple
@@ -170,10 +173,9 @@ class MPDFcalculator:
                                           linearTermMethod, False, self.qwindow,
                                           self.qgrid)
         elif correlationMethod == 'full':  # change magnitudes of the spins
-            originalSpins = 1.0*self.magstruc.spins
             for i, currentIdx in enumerate(self.magstruc.calcIdxs):
-                self.magstruc.spins = self.magstruc.generateScaledSpins(currentIdx)
-                rcalc, frtemp = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,
+                scaledSpins = self.magstruc.generateScaledSpins(currentIdx)
+                rcalc, frtemp = calculatemPDF(self.magstruc.atoms, scaledSpins,
                                               self.magstruc.gfactors, [currentIdx],
                                               self.rstep, self.rmin, self.rmax,
                                               peakWidth, self.qmin, self.qmax,
@@ -187,7 +189,6 @@ class MPDFcalculator:
                     frcalc = 1.0*frtemp
                 else:
                     frcalc += frtemp
-                self.magstruc.spins = 1.0*originalSpins
             frcalc /= len(self.magstruc.calcIdxs)
         else:  # simple method: apply exponential envelope
             calcIdxs = self.magstruc.calcIdxs
@@ -237,7 +238,7 @@ class MPDFcalculator:
                         correlation length; more accurate (especially for very
                         short correlation lengths) but slower (especially if
                         rmax is beyond ~30 A)
-                'auto'; simple method is chosen if xi <= 5 A, full otherwise
+                'auto'; full method is chosen if xi <= 5 A, simple otherwise
                 Note that any other option will be converted to 'simple'
             linearTermMethod (string): determines how the calculation will
                 handle the linear term present for magnetic structures with a net

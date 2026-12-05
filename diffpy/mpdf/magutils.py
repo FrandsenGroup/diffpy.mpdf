@@ -24,7 +24,6 @@ from scipy.optimize import least_squares
 from diffpy.srreal.bondcalculator import BondCalculator
 from diffpy.srreal.pdfcalculator import PDFCalculator
 from scipy.signal import convolve, fftconvolve, correlate
-from scipy.optimize import least_squares
 import periodictable as pt
 
 # neutron magnetic moment in nuclear magnetons
@@ -459,7 +458,7 @@ def spinsFromAtoms(magstruc, positions, fractional=True, returnIdxs=False):
         print('The following atomic positions do not correspond to a spin:')
         for bad in badlist:
             if fractional:
-                bad = magstruc.struc.lattice.fractional(pos)
+                bad = magstruc.struc.lattice.fractional(bad)
             print(bad)
     if not returnIdxs:
         return spins
@@ -1264,8 +1263,9 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
         s2 += np.histogram(d1xyzr, bins=rbin, weights=gi * gj * w2)[0]
 
     # apply Gaussian shape function
-    if psigma != None:
-        x = np.arange(-3, 3, rstep)
+    if (psigma is not None) and (psigma > 0):
+        halfwidth = max(3.0, 6.0 * psigma)  # kernel must cover the Gaussian tails
+        x = np.arange(-halfwidth, halfwidth, rstep)
         y = np.exp(-x ** 2 / psigma ** 2 / 2) * (1 / np.sqrt(2 * np.pi) / psigma)
 
         s1[0] = 0
@@ -1607,7 +1607,7 @@ def generate_damping_matrix(e1, e2, e3, xi1, xi2, xi3):
     dampingMat = np.matmul(np.matmul(m1, m2), m3)
     return dampingMat
 
-def estimate_effective_xi(dampingMat, N=1000):
+def estimate_effective_xi(dampingMat, N=1000, seed=None):
     """
     Estimate the effective correlation length for a given damping matrix. 
     
@@ -1622,6 +1622,8 @@ def estimate_effective_xi(dampingMat, N=1000):
         dampingMat (numpy array): 3x3 damping matrix corresponding to a
             (potentially) anisotropic correlation length.
         N (int): number of random directions to average over. Default is 1000.
+        seed (int or numpy Generator): seed for the random directions. Give a
+            fixed value for reproducible results (e.g. inside a fit).
         
     Returns: estimated effective correlation length.
     """
@@ -1629,8 +1631,9 @@ def estimate_effective_xi(dampingMat, N=1000):
     ev = np.linalg.eig(dampingMat)[0]
     dampingMat = np.array([[ev[0],0,0],[0,ev[1],0],[0,0,ev[2]]])
     # generate uniform sampling of direction
-    ths = np.arccos(np.random.uniform(-1, 1, size=N))
-    phis = np.random.uniform(-np.pi, np.pi, size=N)
+    rng = np.random.default_rng(seed)
+    ths = np.arccos(rng.uniform(-1, 1, size=N))
+    phis = rng.uniform(-np.pi, np.pi, size=N)
     x = np.sin(ths)*np.cos(phis)
     y = np.sin(ths)*np.sin(phis)
     z = np.cos(ths)
@@ -1651,8 +1654,8 @@ def gauss(grid,s=0.5):
         grid (array): the 3D spatial coordinates for the gaussian kernel
         s (float): The standard deviation for the gaussian kernel
     """
-    g = lambda point: 1/(s*np.sqrt((2*np.pi*s)**3))*np.exp(-1/2*(np.linalg.norm(point)/s)**2)
-    return np.apply_along_axis(g,3,grid)
+    r2 = np.sum(np.asarray(grid)**2, axis=-1)
+    return np.exp(-0.5*r2/s**2) / ((2*np.pi)**1.5 * s**3)
 
 def vec_ac(a1,a2,delta,corr_mode="same"):
     """Correlate two 3D vector fields

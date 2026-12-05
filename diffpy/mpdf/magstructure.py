@@ -195,7 +195,7 @@ class MagSpecies:
         if latVecs is None:
             self.latVecs = np.array([[4., 0, 0], [0, 4., 0], [0, 0, 4.]])
         else:
-            self.ff = latVecs
+            self.latVecs = latVecs
         if atomBasis is None:
             self.atomBasis = np.array([[0, 0, 0]])
         else:
@@ -561,10 +561,14 @@ class MagStructure:
         if not duplicate:
             if ffqgrid is None:
                 ffqgrid = np.arange(0, 10.0, 0.01)
-            self.species[label] = MagSpecies(self.struc, label, strucIdxs, atoms, spins,
-                                             self.rmaxAtoms, basisvecs, kvecs, S, L,
-                                             J, gS, gL, g, j2type, ffparamkey, ffqgrid, ff,
-                                             self.verbose, occ)
+            self.species[label] = MagSpecies(struc=self.struc, label=label,
+                                             strucIdxs=strucIdxs, atoms=atoms,
+                                             spins=spins, rmaxAtoms=self.rmaxAtoms,
+                                             basisvecs=basisvecs, kvecs=kvecs,
+                                             S=S, L=L, J=J, gS=gS, gL=gL, g=g,
+                                             j2type=j2type, ffparamkey=ffparamkey,
+                                             ffqgrid=ffqgrid, ff=ff,
+                                             verbose=self.verbose, occ=occ)
             # update the list of fractions
             totatoms = 0.0
             for key in self.species:
@@ -590,7 +594,7 @@ class MagStructure:
         tempS = np.array([[0, 0, 0]])
         for key in self.species:
             na = self.species[key].atoms.shape[0]
-            ns = self.species[key].atoms.shape[0]
+            ns = self.species[key].spins.shape[0]
             if (na > 0) and (na == ns):            
                 tempA = np.concatenate((tempA, self.species[key].atoms))
                 tempS = np.concatenate((tempS, self.species[key].spins))
@@ -700,7 +704,7 @@ class MagStructure:
         temp = np.array([2.0])
         for key in self.species:
             temp = np.concatenate((temp,
-                                   (self.species[key].gS+self.species[key].gL)*np.ones(self.species[key].spins.shape[0])))
+                                   self.species[key].g*np.ones(self.species[key].spins.shape[0])))
         self.gfactors = temp[1:]
 
     def makeFractions(self):
@@ -1031,10 +1035,10 @@ class MagStructure:
         Sets the calculated number equal to self.magneticAtomRatio.
 
         """
-        occ = self.struc.occupancy
-        totalOcc = occ.sum()
-        numMagAtoms = 0
         if self.struc != []:
+            occ = self.struc.occupancy
+            totalOcc = occ.sum()
+            numMagAtoms = 0
             for key in self.species:
                 strucIdxs = self.species[key].strucIdxs
                 numMagAtoms += occ[strucIdxs].sum()
@@ -1067,7 +1071,7 @@ class MagStructure:
             netMag = np.array([0.0,0.0,0.0])
             if self.struc != []:
                 for key in self.species:
-                    g = self.species[key].gS + self.species[key].gL
+                    g = self.species[key].g
                     mag = g * np.linalg.norm(self.species[key].spins[0]) # assumes constant magnitude of spins
                     mags.append(mag)
                     weight = np.sum(self.struc.occupancy[self.species[key].strucIdxs])

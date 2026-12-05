@@ -52,8 +52,8 @@ def window_Lorch(q, qmaxwindow):
     """
     window = 0.0 * q
     mask = (q <= qmaxwindow)
-    window[mask] = (qmaxwindow/np.pi/q[mask]) * \
-                   np.sin(np.pi*q[mask]/qmaxwindow)
+    # sin(pi q/qmax)/(pi q/qmax), written with np.sinc so that q = 0 gives 1
+    window[mask] = np.sinc(q[mask]/qmaxwindow)
     return window
 
 def getmPDF_unnormalized(q, iq, qmin, qmax, rmin=0.05, rmax=100, rstep=0.01):
