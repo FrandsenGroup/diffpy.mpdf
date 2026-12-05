@@ -21,7 +21,7 @@ from collections import namedtuple
 import numpy as np
 from diffpy.mpdf._guard import AttributeGuard
 import matplotlib.pyplot as plt
-from diffpy.mpdf.magutils import calculatemPDF, calculateDr
+from diffpy.mpdf.magutils import calculatemPDF, calculateDr, terminate_mpdf
 
 # Result of MPDFcalculator.calc(both=True). It unpacks like the plain tuple
 # returned before:  r, fr, dr = mc.calc(both=True)
@@ -239,12 +239,15 @@ class MPDFcalculator(AttributeGuard):
                                               self.magstruc.K1, self.magstruc.rho0,
                                               self.magstruc.netMag, xi,
                                               linearTermMethod, False, self.qwindow,
-                                              self.qgrid)
+                                              self.qgrid, terminate=False)
                 if i==0:
                     frcalc = 1.0*frtemp
                 else:
                     frcalc += frtemp
             frcalc /= len(self.magstruc.calcIdxs)
+            # the termination is linear: apply it once, to the average
+            rcalc, frcalc = terminate_mpdf(rcalc, frcalc, self.qmin, self.qmax,
+                                           self.qwindow, self.qgrid)
         else:  # simple method: apply exponential envelope
             calcIdxs = self.magstruc.calcIdxs
             rcalc, frcalc = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,

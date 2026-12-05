@@ -104,6 +104,38 @@
 - `generateScaledSpins` with a damping matrix no longer emits a
   divide-by-zero RuntimeWarning; `np.trapz` deprecation warnings are gone.
 
+### Performance
+Results are unchanged (to ~1e-11 relative, rounding only). Times for MnO
+(20,800 atoms, rmax = 30 A, qmax = 25) on the development machine:
+
+| Operation | 1.0.4 | 1.1.0 |
+|---|---|---|
+| `calc()` | 5.1 ms | 1.8 ms |
+| `calc(both=True)` | 8.5 ms | 2.2 ms |
+| `calc()`, 16 origins | 60 ms | 8.6 ms |
+| `calc(correlationMethod='full')`, 1 origin | 59 ms | 2.5 ms |
+| `calc(correlationMethod='full')`, 16 origins | 1.6 s | 29 ms |
+| `MPDFtransformer.getmPDF()` (Q grid of 3,900 points) | 0.72 s | 0.05 s |
+
+- `calculatemPDF` sums all pairs at once (with `np.bincount`) and caches the
+  pair geometry (distances, directions, bins), keyed on the exact atom
+  positions; fits that change only spins, scales or widths reuse it.
+- `calculateDr` caches the self-convolution of the form factor and the
+  terminated paramagnetic term, keyed on the exact inputs.
+- The termination kernel (including a Q-space window) is cached.
+- `correlationMethod='full'` terminates once, after averaging the origins
+  (termination is linear, so the result is the same), and
+  `generateScaledSpins` computes distances vectorized.
+- `cosTransformDirectIntegration` / `sinTransformDirectIntegration` (used by
+  `MPDFtransformer`) use an angle-addition recurrence instead of evaluating
+  cos(qr) for every (q, r).
+- `magutils.ups` (3D-mPDF) is vectorized (~250x faster).
+- New `magutils.terminate_mpdf(r, fr, qmin, qmax, qwindow, qgrid)` applies
+  the Q-space termination to any mPDF, and `calculatemPDF(...,
+  terminate=False)` skips it.
+- Coincident atoms (distance 0 from an origin) are skipped instead of making
+  the whole mPDF NaN.
+
 ### Packaging
 - `pyproject.toml` declares its build system and dependencies.
 - GitHub Actions run the tests on Linux and Windows with conda-forge.

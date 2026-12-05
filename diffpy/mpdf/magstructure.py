@@ -1029,7 +1029,7 @@ class MagStructure(AttributeGuard):
             xi = self.corrLength
             if xi != 0.0:
                 distanceVecs = self.atoms - self.atoms[originIdx]
-                distances = np.apply_along_axis(np.linalg.norm, 1, distanceVecs)
+                distances = np.linalg.norm(distanceVecs, axis=1)
                 rescale = np.exp(-distances/xi)[:,np.newaxis] 
                 scaledSpins *= rescale 
         else:
@@ -1050,9 +1050,11 @@ class MagStructure(AttributeGuard):
                     rescale = np.exp(-distances/xi)[:,np.newaxis] 
                     scaledSpins *= rescale                     
                 else:
-                    print('Damping matrix is not symmetric. Spins will not be modified.')
+                    warnings.warn('Damping matrix is not symmetric. Spins will '
+                                  'not be modified.', UserWarning, stacklevel=2)
             else:
-                print('Damping matrix is not a 3x3 matrix. Spins will not be modified.')
+                warnings.warn('Damping matrix is not a 3x3 matrix. Spins will '
+                              'not be modified.', UserWarning, stacklevel=2)
 
         return scaledSpins
 
