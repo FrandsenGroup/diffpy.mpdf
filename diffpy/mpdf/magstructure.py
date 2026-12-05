@@ -417,6 +417,12 @@ class MagStructure:
         K2 (float): another constant used for calculating Dr.
         fractions (python dictionary): Dictionary providing the fraction of
             spins in the magnetic structure corresponding to each species.
+        Uiso (float): isotropic atomic displacement parameter of the magnetic
+            ions in A^2, in the same convention as the atomic PDF (e.g. the
+            refined Uiso of the magnetic ion). The mPDF peak of a pair then
+            has a Gaussian width sigma = sqrt(2 Uiso). Default 0.005.
+            (Before version 1.1.0 the width was sqrt(Uiso), so Uiso values
+            from older fits should be halved to give the same peak width.)
         verbose (boolean): If True, will print messages relating to the structure.
             Useful for troubleshooting. Default is False.
         calcIdxs (python list): list giving the indices of the atoms array
@@ -442,7 +448,7 @@ class MagStructure:
 
     def __init__(self, struc=None, species=None, atoms=None, spins=None,
                  gfactors=None, rmaxAtoms=30.0, avgmom=None, ffqgrid=None, ff=None,
-                 label='', K1=None, K2=None, fractions=None, Uiso=0.01,
+                 label='', K1=None, K2=None, fractions=None, Uiso=0.005,
                  calcIdxs=None, corrLength=0.0, dampingMat=0.0, verbose=False,
                  netMag=0, rho0=0, magneticAtomRatio=0, atomic_struc=None,
                  transform=''):

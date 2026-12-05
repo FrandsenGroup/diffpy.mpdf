@@ -16,6 +16,24 @@
   it as zero below rmin - 4 A. For an r window such as 35-45 A with qmax = 25
   this changes f(r) by up to 0.4% and d(r) by up to 2%; the window now equals
   the same r range of a full 0-45 A calculation exactly.
+- **`MagStructure.Uiso` now follows the atomic PDF convention.** It is the
+  displacement parameter of each magnetic ion, so a pair has a peak width
+  sigma = sqrt(2 Uiso) (it was sqrt(Uiso)). The refined Uiso of the magnetic
+  ion from an atomic PDF fit can be used directly. The default changed from
+  0.01 to 0.005, so the default peak width is unchanged. **Uiso values from
+  older fits must be halved** to reproduce the same mPDF.
+- **MPDFtransformer polynomial correction.** The weights of the two
+  neighboring polynomial degrees were swapped, and when
+  rpoly*qmaxinst/pi was a whole number both were zero, so the correction was
+  silently off. Normalized mPDFs from `MPDFtransformer` therefore change for
+  any rpoly > 0. `rpoly = 0` still switches the correction off.
+- **`calculateMagScatt`** returned S(Q) - 1 and I(Q) too small by a factor
+  sqrt(2/pi) = 0.80; with qmin > 0 its first point was set to zero.
+- **`calculate_ordered_moment`** uncertainties were wrong by a factor g|S|/2
+  (the partial derivatives lacked g|S|/2 and the correlation-length factor).
+  The moment now uses the mean g and mean spin magnitude, like
+  `calculate_ordered_scale`, so the two functions are inverses (this changes
+  the moment only for structures whose spins differ in g or length).
 
 ### Fixed
 - The termination of the mPDF for qmin > 0 and the odd extension of f(r) in

@@ -1446,17 +1446,22 @@ def calculateMagScatt(r, fr, qmin=0.0, qmax=20.0, qstep=0.01, quantity='sq'):
             provide the unnormalized mPDF.
     Returns: q-grid and associated magnetic scattering.
     """
+    # f(r) = (2/pi) int F(Q) sin(Qr) dQ  <=>  F(Q) = int f(r) sin(Qr) dr.
+    # sinTransform carries a factor sqrt(2/pi), which is removed here (it
+    # made S(Q) - 1 and I(Q) too small by a factor 0.80 before 1.1.0).
     if quantity == 'sq':
         q, fq = sinTransform(r, fr, qmin, qmax, qstep)
-        sq = 1.0 * fq
-        sq[1:] = fq[1:] / q[1:] + 1
-        sq[0] = 0.0
+        fq = fq * np.sqrt(np.pi / 2.0)
+        sq = np.zeros_like(fq)
+        nz = q > 0
+        sq[nz] = fq[nz] / q[nz] + 1
         return q, sq
     elif quantity == 'iq':
         q, iqq = sinTransform(r, fr, qmin, qmax, qstep)
-        iq = 1.0 * iqq
-        iq[1:] = iq[1:] / q[1:]
-        iq[0] = 0.0
+        iqq = iqq * np.sqrt(np.pi / 2.0)
+        iq = np.zeros_like(iqq)
+        nz = q > 0
+        iq[nz] = iqq[nz] / q[nz]
         return q, iq
     else:
         print('Please specify a valid magnetic scattering type (sq or iq).')
@@ -1486,8 +1491,10 @@ def calculate_ordered_moment(mc,nucScale,returnUncertainty=False,inputUnc=[]):
     ns = mstr.magneticAtomRatio # fraction of total atoms that are magnetic
     bAvg = calculateAvgB(struc) # average nuclear scattering length in fm
     bAvg /= 10.0 # convert to units of 10^-14 m
-    g = mstr.gfactors[0] # g factor for the magnetic structrue
-    vectorMag = np.linalg.norm(mstr.spins[0]) # magnitude of spin vectors used in calculation
+    # same g and spin magnitude as calculate_ordered_scale, so that the two
+    # functions are inverses of each other
+    g = np.mean(mstr.gfactors) # g factor for the magnetic structure
+    vectorMag = calculate_avg_spin_magnitude(mstr) # magnitude of spin vectors used in calculation
     m = g * np.sqrt(mc.ordScale * bAvg**2 / (nucScale * ns)) * vectorMag
     if mstr.corrLength != 0:
         # find correlation length and nearest neighbor distance
@@ -1496,9 +1503,10 @@ def calculate_ordered_moment(mc,nucScale,returnUncertainty=False,inputUnc=[]):
         m *= np.exp(-rNN / 2.0 / xi)
     if returnUncertainty:
         d_mscl, d_nscl, d_xi = inputUnc
-        # partial derivatives for error estimation
-        dmdmscl = bAvg/np.sqrt(nucScale*ns*mc.ordScale)
-        dmdnscl = -bAvg*np.sqrt(mc.ordScale/(ns*nucScale**3))
+        # partial derivatives of m = g |S| b sqrt(ordScale/(nucScale ns))
+        # * exp(-rNN/(2 xi)) for error propagation
+        dmdmscl = m / (2.0 * mc.ordScale)
+        dmdnscl = -m / (2.0 * nucScale)
         if mstr.corrLength != 0:
             dmdxi = rNN*m/(2*xi**2)
         else:

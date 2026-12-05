@@ -168,7 +168,10 @@ class MPDFcalculator:
         if not hasattr(self.magstruc, 'atoms'):
             raise ValueError('MPDFcalculator.magstruc must be set to a '
                              'MagStructure before calling calc().')
-        peakWidth = np.sqrt(self.magstruc.Uiso)
+        # MagStructure.Uiso is the isotropic displacement parameter of each
+        # magnetic ion, as in the atomic PDF; a pair of independently
+        # vibrating ions has a distance spread sigma^2 = 2 Uiso.
+        peakWidth = np.sqrt(2.0 * self.magstruc.Uiso)
         if correlationMethod not in ['simple', 'full', 'auto']:
             correlationMethod = 'simple'  # convert non-standard inputs to simple
         if linearTermMethod not in ['exact', 'autoslope', 'fullauto']:

@@ -199,8 +199,13 @@ def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
     nr = rpoly * qmaxinst / np.pi # non-integer polynomial degree
     nlow = int(np.floor(nr))
     nhigh = int(np.ceil(nr))
-    weight_low = nr - nlow
-    weight_high = nhigh - nr
+    # Interpolate between the two neighboring integer degrees. (Before
+    # version 1.1.0 these weights were swapped, and both were zero when nr
+    # was an integer, which silently switched the correction off.)
+    weight_high = nr - nlow
+    weight_low = 1.0 - weight_high
+    if rpoly == 0:
+        weight_low = 0.0  # rpoly = 0 switches the correction off
     
     mask2 = np.logical_and(q>=qmin, q<=qmaxinst)
     
