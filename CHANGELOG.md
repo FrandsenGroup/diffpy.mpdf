@@ -3,7 +3,19 @@
 ## 1.1.0 (unreleased)
 
 ### Changed results (read before upgrading)
-- (filled in as the output-changing fixes land)
+- **r grid.** `MPDFcalculator.calc` now returns the mPDF exactly on
+  `rmin + k*rstep` (k = 0..n, last point <= rmax). Before, when 4 A
+  (`extendedrmin`) was not a multiple of rstep (e.g. rstep = 0.03), every
+  returned r was shifted off that grid (0.01, 0.04, ... instead of 0, 0.03,
+  ...), the number of points could be off by one (the "operands could not be
+  broadcast together with shapes (N+1,) (N,)" error), and the odd extension
+  of f(r) in the termination was silently skipped. With rstep = 0.01 and
+  rmin <= 4 A, results are unchanged (to ~1e-10).
+- **High-r windows.** The calculation now always starts at r = 0, so the
+  termination and form-factor convolutions see all of f(r) instead of treating
+  it as zero below rmin - 4 A. For an r window such as 35-45 A with qmax = 25
+  this changes f(r) by up to 0.4% and d(r) by up to 2%; the window now equals
+  the same r range of a full 0-45 A calculation exactly.
 
 ### Fixed
 - The termination of the mPDF for qmin > 0 and the odd extension of f(r) in
@@ -34,6 +46,13 @@
   s^3); this changes only the overall scale of the 3D-mPDF. It is also
   vectorized.
 - `estimate_effective_xi` takes a `seed` for reproducible results.
+
+### Added
+- `MPDFcalculator.calc(r=...)` returns the mPDF on any r grid (e.g. the data
+  grid): exactly at multiples of rstep, linearly interpolated elsewhere.
+- `calc(both=True)` returns an `MPDFResult` namedtuple
+  `(r, normalized, unnormalized)`; it unpacks as before.
+- `MPDFcalculator.rgrid()` now returns exactly the grid used by `calc()`.
 
 ### Packaging
 - `pyproject.toml` declares its build system and dependencies.

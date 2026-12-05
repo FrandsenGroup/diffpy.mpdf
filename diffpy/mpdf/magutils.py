@@ -668,13 +668,17 @@ def cv(x1, y1, x2, y2, align=False, normalize=False):
     """
     dx = x1[1] - x1[0]
     ycv = dx * convolve(y1, y2, 'full')
-    xcv = np.linspace(x1[0] + x2[0], x1[-1] + x2[-1], len(ycv))
+    # the full convolution lives on x1[0] + x2[0] + k*dx; build it by index
+    # (not linspace) so that it is exactly commensurate with x1
+    xcv = x1[0] + x2[0] + dx * np.arange(len(ycv))
     if align: # align output with the x1 and y1 input grids
-        lb = x1[0] - 0.5 * dx
-        ub = x1[-1] + 0.5 * dx
-        mask = np.logical_and(xcv > lb, xcv < ub)
-        ycv = ycv[mask]
-        xcv = xcv[mask]
+        i0 = int(np.round(-x2[0] / dx))
+        out = np.zeros(len(x1), dtype=ycv.dtype)
+        lo, hi = max(i0, 0), min(i0 + len(x1), len(ycv))
+        if hi > lo:
+            out[lo - i0:hi - i0] = ycv[lo:hi]
+        ycv = out
+        xcv = np.array(x1, dtype=float, copy=True)
     if normalize: # normalize y1 to its original scale
         try:
             ycv /= np.trapz(y2, x2)
@@ -711,10 +715,7 @@ def cv_odd(r, fr, rk, kernel):
     fodd = np.concatenate((-fr[:0:-1], fr))
     fodd[len(fr) - 1] = 0.0  # an odd function vanishes at r = 0
     rcv, frcv = cv(rodd, fodd, rk, kernel, align=True, normalize=False)
-    keep = rcv > -0.5 * dr
-    if keep.sum() == len(r):
-        return r, frcv[keep]  # return the input grid exactly
-    return rcv[keep], frcv[keep]
+    return r, frcv[len(fr) - 1:]  # the r >= 0 half, on the input grid exactly
 
 
 def fourierTransform(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # requires even q-grid
@@ -1213,15 +1214,14 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
     # check if g-factors have been provided
     if sxyz.shape[0] != gfactors.shape[0]:
         gfactors = 2.0 * np.ones(sxyz.shape[0])
-    # calculate s1, s2
-    r = np.arange(rmin - extendedrmin, rmax + extendedrmax + rstep, rstep)
-    r = np.round(r, decimals=6)
-    # don't calculate for negative r
-    if r[0] < 0:
-        startIdx = np.argmin(np.abs(r))
-        if r[startIdx] < 0:
-            startIdx += 1
-        r = r[startIdx:]
+    # Calculation grid: integer multiples of rstep from r = 0 to beyond rmax.
+    # Starting at r = 0 (rather than rmin - extendedrmin) puts r = 0 on the
+    # grid, which the odd extension of f(r) in the termination and
+    # form-factor convolutions needs, and keeps every point commensurate with
+    # rstep, so that the requested output grid can be cut out exactly.
+    # extendedrmin is no longer needed and is kept for compatibility only.
+    nmax = int(np.ceil((rmax + extendedrmax) / rstep - 1e-6))
+    r = rstep * np.arange(nmax + 1)
     rbin = np.concatenate([r - rstep / 2, [r[-1] + rstep / 2]])
 
     s1 = np.zeros(len(r))
@@ -1265,15 +1265,18 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
     # apply Gaussian shape function
     if (psigma is not None) and (psigma > 0):
         halfwidth = max(3.0, 6.0 * psigma)  # kernel must cover the Gaussian tails
-        x = np.arange(-halfwidth, halfwidth, rstep)
+        m = int(np.ceil(halfwidth / rstep))
+        x = rstep * np.arange(-m, m + 1)  # symmetric, odd length, centered at 0
         y = np.exp(-x ** 2 / psigma ** 2 / 2) * (1 / np.sqrt(2 * np.pi) / psigma)
 
+        n = len(s1)
         s1[0] = 0
-        s1 = fftconvolve(s1, y)
-        s1 = s1[int(len(x) / 2): int(-len(x) / 2 + 1)]
-
-        s2 = fftconvolve(s2, y) * rstep
-        s2 = s2[int(len(x) / 2): int(-len(x) / 2 + 1)]
+        s1 = fftconvolve(s1, y)[m:m + n]
+        s2 = fftconvolve(s2, y)[m:m + n] * rstep
+    else:
+        # no broadening: turn the histogram of delta functions into a density
+        s1[0] = 0
+        s1 = s1 / rstep
 
     ss2 = np.cumsum(s2)
 
@@ -1327,9 +1330,10 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
     # Fourier transform relating the mPDF to the scattering (see cv_odd). The
     # odd extension spans [-R, R] with R = r[-1], so the kernel must extend to
     # +-2R for the convolution to be complete everywhere on [0, R].
-    kmax = 2.0 * r[-1]
+    nk = 2 * (len(r) - 1)
+    kmax = nk * rstep
     if qmin >= 0 and qmax > qmin and len(qgrid) == 1: # no window function
-        rth = np.arange(-kmax, kmax + rstep, rstep)
+        rth = rstep * np.arange(-nk, nk + 1)
         th = (qmax/np.pi) * np.sinc(qmax * rth / np.pi) - (qmin / np.pi) * np.sinc(qmin * rth / np.pi)
         rcv, frcv = cv_odd(r, fr, rth, th)
     elif len(qgrid) > 1: # use the window function
@@ -1411,7 +1415,7 @@ def calculateDr(r, fr, q, ff, paraScale=1.0, rmintr=-5.0, rmaxtr=5.0,
             rk, kern = fourierTransform(qgrid, qwindow, rmin=-kmax, rmax=kmax, rstep=dp)
             kern = np.real(kern) / np.sqrt(2.0 * np.pi)
         else:
-            rk = np.arange(-kmax, kmax + dp, dp)
+            rk = dp * np.arange(-2 * nR, 2 * nR + 1)
             kern = (qmax / np.pi) * np.sinc(qmax * rk / np.pi) - (qmin / np.pi) * np.sinc(qmin * rk / np.pi)
         rpara, para = cv(rext, pext, rk, kern, align=True, normalize=False)
     # make sure para and Dr match up in shape
