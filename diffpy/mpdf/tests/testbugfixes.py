@@ -11,6 +11,8 @@ from diffpy.mpdf.magutils import (calculatemPDF, gauss, estimate_effective_xi,
 from diffpy.mpdf.mpdftransformer import window_Lorch
 from diffpy.structure import loadStructure
 
+_trapz = getattr(np, "trapezoid", None) or np.trapz
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -107,8 +109,8 @@ class CalculatorFixes(unittest.TestCase):
                                 extendedrmax=0)
         # compare the integral of r*f(r) (delta part) over the peak region
         m = (r > 1) & (r < 19)
-        self.assertAlmostEqual(np.trapezoid((r * fr)[m], r[m]) /
-                               np.trapezoid((r0 * fr0)[m], r0[m]), 1.0,
+        self.assertAlmostEqual(_trapz((r * fr)[m], r[m]) /
+                               _trapz((r0 * fr0)[m], r0[m]), 1.0,
                                delta=0.005)
 
 

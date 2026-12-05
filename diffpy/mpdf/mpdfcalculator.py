@@ -16,8 +16,10 @@
 """class to perform mPDF calculations"""
 
 import copy
+import warnings
 from collections import namedtuple
 import numpy as np
+from diffpy.mpdf._guard import AttributeGuard
 import matplotlib.pyplot as plt
 from diffpy.mpdf.magutils import calculatemPDF, calculateDr
 
@@ -39,7 +41,7 @@ def _on_grid(rcalc, y, rout, rstep):
         return y[ki]
     return np.interp(rout, rcalc, y)
 
-class MPDFcalculator:
+class MPDFcalculator(AttributeGuard):
     """Create an MPDFcalculator object to help calculate mPDF functions.
 
     This class is loosely modelled after the PDFcalculator class in diffpy.
@@ -68,7 +70,8 @@ class MPDFcalculator:
         rstep (float): step size for r-grid of calculated mPDF.
         ordScale (float): overall scale factor for the mPDF function f(r).
         paraScale (float): scale factor for the paramagnetic part of the
-            unnormalized mPDF function D(r).
+            unnormalized mPDF d(r). It has no effect on the normalized mPDF
+            f(r), so it must be fixed (not refined) in fits to f(r) or G(r).
         rmintr (float): minimum value of r for the Fourier transform of the
             magnetic form factor required for unnormalized mPDF.
         rmaxtr (float): maximum value of r for the Fourier transform of the
@@ -91,8 +94,11 @@ class MPDFcalculator:
         else:
             self.magstruc = magstruc
             if magstruc.rmaxAtoms < rmax:
-                print('Warning: Your structure may not be big enough for your')
-                print('desired calculation range.')
+                warnings.warn('MagStructure.rmaxAtoms ({0}) is smaller than rmax '
+                              '({1}); the structure may not be big enough for '
+                              'the calculation range.'.format(magstruc.rmaxAtoms,
+                                                              rmax),
+                              UserWarning, stacklevel=2)
         self.extendedrmin = extendedrmin
         self.extendedrmax = extendedrmax
         self.qdamp = qdamp
@@ -114,12 +120,17 @@ class MPDFcalculator:
             self.qgrid = np.array([0])
         else:
             self.qgrid = qgrid
+        self._guard_on = True
 
     def __repr__(self):
+        info = ('MPDFcalculator(rmin={0}, rmax={1}, rstep={2}, qmin={3}, '
+                'qmax={4}, qdamp={5}, ordScale={6}, paraScale={7})'.format(
+                    self.rmin, self.rmax, self.rstep, self.qmin, self.qmax,
+                    self.qdamp, self.ordScale, self.paraScale))
         if self.label == '':
-            return 'MPDFcalculator() object'
+            return info
         else:
-            return self.label+': MPDFcalculator() object'
+            return self.label + ': ' + info
 
     def calc(self, normalized=True, both=False, correlationMethod='simple',
              linearTermMethod='exact', r=None):
@@ -173,9 +184,15 @@ class MPDFcalculator:
         # vibrating ions has a distance spread sigma^2 = 2 Uiso.
         peakWidth = np.sqrt(2.0 * self.magstruc.Uiso)
         if correlationMethod not in ['simple', 'full', 'auto']:
+            warnings.warn('Unknown correlationMethod {0!r}; using '
+                          "'simple'.".format(correlationMethod), UserWarning,
+                          stacklevel=2)
             correlationMethod = 'simple'  # convert non-standard inputs to simple
         if linearTermMethod not in ['exact', 'autoslope', 'fullauto']:
-            linearTermMethod = 'exact'  # convert non-standard inputs to simple
+            warnings.warn('Unknown linearTermMethod {0!r}; using '
+                          "'exact'.".format(linearTermMethod), UserWarning,
+                          stacklevel=2)
+            linearTermMethod = 'exact'  # convert non-standard inputs to exact
         if r is None:
             rout = self.rgrid()
         else:
@@ -191,11 +208,13 @@ class MPDFcalculator:
                 correlationMethod = 'simple'
 
         if type(dampingMat) == np.ndarray and correlationMethod != 'full':
-            print("Warning: correlationMethod should be set to 'full' when using")
-            print("the damping matrix instead of a scalar correlation length.")
+            warnings.warn("correlationMethod should be 'full' when the damping "
+                          "matrix is used instead of a scalar correlation "
+                          "length.", UserWarning, stacklevel=2)
         if type(dampingMat) != np.ndarray and linearTermMethod == 'fullauto':
-            print("Warning: 'fullauto' should only be used with an anisotropic")
-            print("correlation length as encoded in the damping matrix.")
+            warnings.warn("linearTermMethod='fullauto' should only be used with "
+                          "an anisotropic correlation length (damping "
+                          "matrix).", UserWarning, stacklevel=2)
         if (xi==0) and (type(dampingMat) != np.ndarray):
             calcIdxs = self.magstruc.calcIdxs
             rcalc, frcalc = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,

@@ -52,3 +52,5 @@ include = ["diffpy*"]
 [tool.pytest.ini_options]
 testpaths = ["diffpy/mpdf/tests"]
 python_files = ["test*.py"]
+# the library itself must never create attributes on its guarded objects
+filterwarnings = ["error::diffpy.mpdf._guard.NewAttributeWarning"]

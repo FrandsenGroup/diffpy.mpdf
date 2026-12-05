@@ -19,8 +19,9 @@ import copy
 import numpy as np
 from scipy.signal import convolve, correlate
 from diffpy.mpdf.magutils import gauss, ups, vec_con, vec_ac
+from diffpy.mpdf._guard import AttributeGuard
 
-class MPDF3Dcalculator:
+class MPDF3Dcalculator(AttributeGuard):
     """Create an MPDF3Dcalculator object to help calculate 3D-mPDF functions
     This class is loosely modelled after the PDFcalculator cless in diffpy.
     At minimum, tie requires a magnetic structure with atoms and spins and will
@@ -44,6 +45,10 @@ class MPDF3Dcalculator:
         self.Ny = None
         self.Nz = None
         self.dr = None
+        self.rmin = None
+        self.rmax = None
+        self.mpdf = None
+        self._guard_on = True
 
     def __repr__(self):
         if self.label == None:

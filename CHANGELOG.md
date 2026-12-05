@@ -72,6 +72,38 @@
   `(r, normalized, unnormalized)`; it unpacks as before.
 - `MPDFcalculator.rgrid()` now returns exactly the grid used by `calc()`.
 
+### Guards against silent mistakes
+- Assigning to a misspelled attribute of `MagSpecies`, `MagStructure`,
+  `MPDFcalculator`, `MPDFtransformer` or `MPDF3Dcalculator` (e.g.
+  `mstruc.calcList = [0]` instead of `calcIdxs`) now raises a
+  `NewAttributeWarning` with a "did you mean ...?" suggestion. To attach your
+  own attributes on purpose: `warnings.simplefilter('ignore',
+  diffpy.mpdf.NewAttributeWarning)`.
+- `MagSpecies` warns when `S` is given explicitly but the spin vectors (from
+  `basisvecs`) have a different length: the basis-vector length, not `S`,
+  sets the spin size. New option `normalize_basisvecs=True` rescales the spins
+  to length `S`. Structures from `create_from_mcif` are not checked (their
+  spins come from the mcif moments).
+- `MPDFtransformer(ff2scale=None)` is the new default and means "fit the
+  form-factor scale"; the fit is now repeated on every `getmPDF()` call
+  (before, the fitted value replaced the request, so later calls silently
+  reused it). Any positive value is used as given. `ff2scale=0` still fits
+  but is deprecated. `getmPDF(type=...)` raises `ValueError` for an unknown
+  type.
+- Unknown `correlationMethod` / `linearTermMethod` strings warn before falling
+  back to the defaults.
+- Warnings that used to be printed on every call (structure too small for
+  rmax, complex spins, missing form factor, damping-matrix advice) are issued
+  with `warnings.warn`, so they appear once instead of in every fit
+  iteration. `runChecks()` reports are unchanged.
+- Documented: `paraScale` has no effect on the normalized mPDF; the meaning of
+  `rpoly` (0 switches the correction off; use <= 0.5 for difference data);
+  the sqrt(2/pi) normalization of `fourierTransform` and the sine/cosine
+  transforms; that `S` does not set the spin length.
+- `MPDFcalculator.__repr__` shows the main parameters.
+- `generateScaledSpins` with a damping matrix no longer emits a
+  divide-by-zero RuntimeWarning; `np.trapz` deprecation warnings are gone.
+
 ### Packaging
 - `pyproject.toml` declares its build system and dependencies.
 - GitHub Actions run the tests on Linux and Windows with conda-forge.

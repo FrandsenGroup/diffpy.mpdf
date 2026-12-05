@@ -17,12 +17,14 @@
 """class to transform magnetic scattering data into mPDF data."""
 
 import copy
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import least_squares
 from numpy.polynomial import Polynomial
 from numpy.polynomial.polynomial import polyval
 from diffpy.mpdf.magutils import sinTransformDirectIntegration
+from diffpy.mpdf._guard import AttributeGuard
 
 def resid1(p, ff, iq, diq):
     """Scale the magnetic form factor to the data."""
@@ -91,7 +93,7 @@ def getmPDF_unnormalized(q, iq, qmin, qmax, rmin=0.05, rmax=100, rstep=0.01):
 def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
                   diq=None, qstart=3.0, rmin=0.05, rmax=100, rstep=0.01,
                   window='None', qmaxwindow=0, windowedgewidth=0.1,
-                  ff2scale=0.0):
+                  ff2scale=None):
     """PDFgetX3-style processing to produce the normalized mPDF.
     
     This function is called by an instance of MPDFtransformer to generate
@@ -109,8 +111,13 @@ def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
         qmaxinst (float): Maximum q value included in the background fit.
             In inverse Angstroms.
         rpoly (float): real-space distance below which artifacts may be
-            introduced; used with qmaxinst to determin polynomial degree.
-            In Angstroms.
+            introduced; used with qmaxinst to determine the polynomial degree
+            n = rpoly*qmaxinst/pi of the background correction (as in
+            PDFgetX3; non-integer n interpolates between the neighboring
+            degrees). In Angstroms. rpoly = 0 switches the correction off.
+            The correction removes slowly varying signal at r < rpoly, so for
+            temperature-difference data with broad diffuse magnetic signal
+            use a small value (<= 0.5) or 0.
         diq (np array): Error bars corresponding to the scattered intensity.
         qstart (float): Starting q-value for which the squared form factor
             will be fit to the data. Fitting range is [qstart, qmaxinst].
@@ -125,12 +132,14 @@ def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
         qmaxwindow (float): Sets the q value where the window goes to 0.
         windowedgewidth (float): approximate width of Fermi-Dirac window.
             Not applicable to 'Lorch' or 'None' window options.
-        ff2scale (float): scale factor applied to the squared form factor
-            before normalizing. If left as 0.0 by default, the scale factor
-            is determined via least-squares fit to data over the interval
-            from qstart to qmaxinst. Ideally, this scale factor should be
-            equal to (2/3)(gamma_n r_0 / 2)^2 g^2 J(J+1),
-            where (gamma_n r_0 / 2)^2 = 0.07265 in units of barns.
+        ff2scale (float or None): scale factor C applied to the squared form
+            factor before normalizing, I(Q) = C F(Q)^2 S(Q). If None (the
+            default), C is determined by a least-squares fit to the data over
+            [qstart, qmaxinst], on every call to getmPDF(). Any positive
+            number is used as a fixed value; for data in absolute units
+            C = (2/3)(gamma_n r_0 / 2)^2 g^2 J(J+1), where
+            (gamma_n r_0 / 2)^2 = 0.07265 barn. The value 0 also requests the
+            fit but is deprecated (use None).
 
     Returns:
         Dictionary with the following keys and values:
@@ -170,7 +179,14 @@ def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
 
     mask1 = np.logical_and(q>=qstart, q<=qmaxinst)
     
-    if ff2scale == 0.0:
+    if isinstance(ff2scale, str) and ff2scale == 'fit':
+        ff2scale = None
+    if ff2scale is not None and ff2scale == 0.0:
+        warnings.warn('ff2scale=0 to request a fit of the form-factor scale is '
+                      'deprecated; use ff2scale=None.', DeprecationWarning,
+                      stacklevel=3)
+        ff2scale = None
+    if ff2scale is None:
         opt1 = least_squares(resid1, [1], args=(ff[mask1], iq[mask1], diq[mask1]))
 
         ff2scale = opt1.x[0]
@@ -262,7 +278,7 @@ def getmPDF_normalized(q, iq, ff, qmin, qmax, qmaxinst, rpoly,
 
     return rv
 
-class MPDFtransformer:
+class MPDFtransformer(AttributeGuard):
     """Control the Fourier transform parameters to produce the mPDF.
 
 
@@ -284,8 +300,13 @@ class MPDFtransformer:
         qmaxinst (float): Maximum q value included in the background fit.
             In inverse Angstroms.
         rpoly (float): real-space distance below which artifacts may be
-            introduced; used with qmaxinst to determin polynomial degree.
-            In Angstroms.
+            introduced; used with qmaxinst to determine the polynomial degree
+            n = rpoly*qmaxinst/pi of the background correction (as in
+            PDFgetX3; non-integer n interpolates between the neighboring
+            degrees). In Angstroms. rpoly = 0 switches the correction off.
+            The correction removes slowly varying signal at r < rpoly, so for
+            temperature-difference data with broad diffuse magnetic signal
+            use a small value (<= 0.5) or 0.
         diq (np array): Error bars corresponding to the scattered intensity.
         qstart (float): Starting q-value for which the squared form factor
             will be fit to the data. Fitting range is [qstart, qmaxinst].
@@ -300,6 +321,15 @@ class MPDFtransformer:
         qmaxwindow (float): Sets the q value where the window goes to 0.
         windowedgewidth (float): approximate width of Fermi-Dirac window.
             Not applicable to 'Lorch' or 'None' window options.
+        ff2scale (float or None): scale factor C applied to the squared form
+            factor before normalizing, I(Q) = C F(Q)^2 S(Q). If None (the
+            default), C is determined by a least-squares fit to the data over
+            [qstart, qmaxinst], on every call to getmPDF(). Any positive
+            number is used as a fixed value; for data in absolute units
+            C = (2/3)(gamma_n r_0 / 2)^2 g^2 J(J+1), where
+            (gamma_n r_0 / 2)^2 = 0.07265 barn. The value 0 also requests the
+            fit but is deprecated (use None).
+            After getmPDF(), the attribute ff2scale holds the value used.
 
     Properties:
         r (np array): r grid of the mPDF.
@@ -330,7 +360,7 @@ class MPDFtransformer:
     def __init__(self, q=None, iq=None, ff=None, qmin=0.0, qmax=10.0,
                  qmaxinst=None, rpoly=1.8, diq=None, qstart=3.0, rmin=0.05,
                  rmax=100.0, rstep=0.01, window=None, qmaxwindow=None,
-                 windowedgewidth=0.1, ff2scale=0.0):
+                 windowedgewidth=0.1, ff2scale=None):
         if q is None:
             self.q = np.array([0])
         else:
@@ -387,6 +417,20 @@ class MPDFtransformer:
         self._mask3 = np.array([])
         self._unnormalized_done = False
         self._normalized_done = False
+        self._guard_on = True
+
+    @property
+    def ff2scale(self):
+        """Scale factor of the squared form factor: the value requested by
+        the user, or after getmPDF() the value used (fitted if requested)."""
+        if self._ff2scale_used is not None:
+            return self._ff2scale_used
+        return self._ff2scale_user
+
+    @ff2scale.setter
+    def ff2scale(self, value):
+        self._ff2scale_user = value
+        self._ff2scale_used = None
 
     def __repr__(self):
         info = 'MPDFtransformer instance: \n'
@@ -506,7 +550,7 @@ class MPDFtransformer:
             MPDFtransformer properties.
         """
         if type not in ['normalized', 'unnormalized']:
-            print('Please choose normalized or unnormalized.')
+            raise ValueError("type must be 'normalized' or 'unnormalized'.")
         elif type == 'unnormalized':
             r, dmag = getmPDF_unnormalized(self.q, self.iq, self.qmin,
                                            self.qmax, self.rmin, self.rmax,
@@ -520,7 +564,7 @@ class MPDFtransformer:
                                         1.0*self.diq, self.qstart, self.rmin,
                                         self.rmax, self.rstep, self.window,
                                         self.qmaxwindow, self.windowedgewidth,
-                                        1.0*self.ff2scale)
+                                        self._ff2scale_user)
             self._r = output['r']
             self._gmag = output['gmag']
             self._sqm = output['sqm']
@@ -537,7 +581,7 @@ class MPDFtransformer:
             self._mask1 = output['mask1']
             self._mask2 = output['mask2']
             self._mask3 = output['mask3']
-            self.ff2scale = output['ff2scale']
+            self._ff2scale_used = output['ff2scale']
             self._normalized_done = True
 
     def makePlots(self, showuncertainty=True):

@@ -18,6 +18,7 @@
 
 import copy
 import re
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import least_squares
@@ -25,6 +26,9 @@ from diffpy.srreal.bondcalculator import BondCalculator
 from diffpy.srreal.pdfcalculator import PDFCalculator
 from scipy.signal import convolve, fftconvolve, correlate
 import periodictable as pt
+
+# np.trapz is deprecated in numpy 2 in favor of np.trapezoid (numpy >= 2.0)
+_trapezoid = getattr(np, 'trapezoid', None) or np.trapz
 
 # neutron magnetic moment in nuclear magnetons
 GAMMA = 1.913
@@ -133,9 +137,10 @@ def generateSpinsXYZ(struc, atoms=np.array([[]]), kvecs=np.array([[0, 0, 0]]),
     spins = np.real(cspins)
 
     if np.abs(np.imag(cspins)).max() > 0.0001:
-        print((np.abs(np.imag(cspins)).max()))
-        print('Warning: basis vectors resulted in complex spins.')
-        print('Imaginary parts have been discarded.')
+        warnings.warn('The basis vectors resulted in complex spins (largest '
+                      'imaginary part {0:.3g}); the imaginary parts have been '
+                      'discarded.'.format(np.abs(np.imag(cspins)).max()),
+                      UserWarning, stacklevel=2)
 
     return spins
 
@@ -309,7 +314,8 @@ def getFFparams(name, j2=False):
         try:
             return j0dict[name]
         except KeyError:
-            print('No magnetic form factor found for that element/ion.')
+            warnings.warn('No magnetic form factor found for {0!r}.'.format(name),
+                          UserWarning, stacklevel=2)
             return ['none']
     else:
         j2dict = {'Am2': [3.5237, 15.9545, 2.2855, 5.1946, -0.0142, 0.5853, 0.0033],
@@ -411,7 +417,8 @@ def getFFparams(name, j2=False):
         try:
             return j2dict[name]
         except KeyError:
-            print('No magnetic form factor found for that element/ion.')
+            warnings.warn('No magnetic form factor found for {0!r}.'.format(name),
+                          UserWarning, stacklevel=2)
             return ['none']
 
 
@@ -681,7 +688,7 @@ def cv(x1, y1, x2, y2, align=False, normalize=False):
         xcv = np.array(x1, dtype=float, copy=True)
     if normalize: # normalize y1 to its original scale
         try:
-            ycv /= np.trapz(y2, x2)
+            ycv /= _trapezoid(y2, x2)
         except AttributeError: # flexibility for different numpy versions
             ycv /= np.trapezoid(y2, x2)
     return xcv, ycv
@@ -739,6 +746,14 @@ def fourierTransform(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # requires even q-
         r (numpy array): independent variable grid for transformed quantity
 
         fr (numpy array): Fourier transform of fq (complex)
+
+    Normalization: fr(r) = sqrt(2/pi) * int_0^qmax fq(q) exp(i q r) dq, so its
+    real part is sqrt(2/pi) times the cosine transform and its imaginary part
+    sqrt(2/pi) times the sine transform. The same factor applies to
+    cosTransform, sinTransform and the *DirectIntegration variants. Hence
+      - mPDF:  f(r) = (2/pi) int F(q) sin(qr) dq = sqrt(2/pi) * sinTransform;
+      - real-space kernel of a Q window W(q),
+        K(r) = (1/pi) int W(q) cos(qr) dq = cosTransform / sqrt(2 pi).
     """
     lostep = int(np.ceil((rmin - 1e-8) / rstep))
     histep = int(np.floor((rmax + 1e-8) / rstep)) + 1
@@ -851,7 +866,7 @@ def cosTransformDirectIntegration(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # doe
     qrmat = np.outer(r, q)
     integrand = fq * np.cos(qrmat)
     try:
-        fr = np.sqrt(2.0 / np.pi) * np.trapz(integrand, q)
+        fr = np.sqrt(2.0 / np.pi) * _trapezoid(integrand, q)
     except AttributeError: # flexibility for different numpy versions
         fr = np.sqrt(2.0 / np.pi) * np.trapezoid(integrand, q)
     return r, fr
@@ -884,7 +899,7 @@ def sinTransformDirectIntegration(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # doe
     qrmat = np.outer(r, q)
     integrand = fq * np.sin(qrmat)
     try:
-        fr = np.sqrt(2.0 / np.pi) * np.trapz(integrand, q)
+        fr = np.sqrt(2.0 / np.pi) * _trapezoid(integrand, q)
     except AttributeError: # flexibility for different numpy versions
         fr = np.sqrt(2.0 / np.pi) * np.trapezoid(integrand, q)
     return r, fr
@@ -942,7 +957,7 @@ def optimizedSubtraction(rhigh, dhigh, rlow, dlow, p0=[0.999, 0.1], print_output
         s = np.exp(-rs ** 2 / 2.0 / sig ** 2)
         xsmooth, ysmooth = cv(x, y, rs, s)
         try:
-            ysmooth /= np.trapz(s, rs)
+            ysmooth /= _trapezoid(s, rs)
         except AttributeError: # flexibility for different numpy versions
             ysmooth /= np.trapezoid(s, rs)
         msk = np.logical_and(xsmooth > (x.min() - 0.5 * dr), xsmooth < (x.max() + 0.5 * dr))
