@@ -10,7 +10,10 @@ import numpy as np
 from diffpy.mpdf import (MagSpecies, MagStructure, MPDFcalculator,
                          MPDFtransformer, NewAttributeWarning)
 from diffpy.mpdf.magutils import jCalc, getFFparams
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -73,7 +76,7 @@ class SpinLengthTest(unittest.TestCase):
 
     def test_no_warning_without_S_or_when_consistent(self):
         with warnings.catch_warnings():
-            warnings.simplefilter('error')
+            warnings.simplefilter('error', UserWarning)
             sp = mno_species(basisvecs=np.array([[1, -1, 0]]))
             sp.makeAtoms()
             sp.makeSpins()

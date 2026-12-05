@@ -8,7 +8,10 @@ from diffpy.mpdf import MagSpecies, MagStructure, MPDFcalculator, MPDFtransforme
 from diffpy.mpdf.magutils import (calculateMagScatt, calculate_ordered_moment,
                                   calculate_ordered_scale, jCalc, getFFparams,
                                   sinTransformDirectIntegration)
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

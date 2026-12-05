@@ -9,7 +9,10 @@ from diffpy.mpdf import MagSpecies, MagStructure, MPDFcalculator
 from diffpy.mpdf.magutils import (calculatemPDF, gauss, estimate_effective_xi,
                                   generate_damping_matrix)
 from diffpy.mpdf.mpdftransformer import window_Lorch
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 
 _trapz = getattr(np, "trapezoid", None) or np.trapz
 

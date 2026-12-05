@@ -13,7 +13,10 @@ from diffpy.mpdf.magutils import (calculatemPDF, calculateDr, terminate_mpdf,
                                   cosTransformDirectIntegration,
                                   sinTransformDirectIntegration, jCalc,
                                   getFFparams, ups, GAMMA, r_0)
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _trapz = getattr(np, 'trapezoid', None) or np.trapz

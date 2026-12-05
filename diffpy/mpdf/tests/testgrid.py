@@ -5,7 +5,10 @@ import os
 import unittest
 import numpy as np
 from diffpy.mpdf import MagSpecies, MagStructure, MPDFcalculator
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 

@@ -26,7 +26,10 @@ import os
 import unittest
 import numpy as np
 import diffpy.mpdf
-from diffpy.structure import loadStructure
+try:  # diffpy.structure >= 3.5
+    from diffpy.structure import load_structure as loadStructure
+except ImportError:
+    from diffpy.structure import loadStructure
 from diffpy.mpdf.magutils import sinTransformDirectIntegration
 
 HERE = os.path.dirname(os.path.abspath(__file__))
