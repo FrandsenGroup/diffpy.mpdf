@@ -1,13 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "diffpy.mpdf"
-version = "1.0.4.2"
+version = "1.1.0"
 authors = [
   { name="Benjamin Frandsen", email="benfrandsen@byu.edu" },
 ]
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.8"
 description = "Tools for magnetic PDF analysis."
 license = {file = "LICENSE.txt"}
+# diffpy.srreal (and through it libdiffpy) should be installed from conda-forge;
+# its PyPI wheels do not bundle the compiled libraries.
+dependencies = [
+  "numpy",
+  "scipy",
+  "matplotlib",
+  "periodictable",
+  "diffpy.structure",
+  "diffpy.srreal",
+]
 classifiers = [
         'Development Status :: 5 - Production/Stable',
         'Environment :: Console',
@@ -18,10 +32,25 @@ classifiers = [
         'Operating System :: Microsoft :: Windows',
         'Operating System :: POSIX',
         'Operating System :: Unix',
-        'Programming Language :: Python :: 3.7',
+        'Programming Language :: Python :: 3',
         'Topic :: Scientific/Engineering :: Physics',
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [project.urls]
 Homepage = "https://github.com/FrandsenGroup/diffpy.mpdf"
 Issues = "https://github.com/FrandsenGroup/diffpy.mpdf/issues"
+
+[tool.setuptools.packages.find]
+include = ["diffpy*"]
+
+[tool.setuptools.package-data]
+"diffpy.mpdf" = ["tests/*.cif", "tests/*.fgr", "tests/testdata/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["diffpy/mpdf/tests"]
+python_files = ["test*.py"]
+# the library itself must never create attributes on its guarded objects
+filterwarnings = ["error::diffpy.mpdf._guard.NewAttributeWarning"]

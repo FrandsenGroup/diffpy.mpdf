@@ -14,26 +14,25 @@
 ##############################################################################
 
 
-"""Definition of __version__, __date__, __gitsha__.
+"""Definition of __version__, __date__, __gitsha__, __timestamp__.
+
+The version comes from the installed package metadata (pyproject.toml).
+__date__, __gitsha__ and __timestamp__ are kept for backward compatibility
+and are empty unless the package metadata provides them.
 """
-import os
+
 try:
-    from configparser import RawConfigParser
-except:
-    from ConfigParser import RawConfigParser
+    from importlib.metadata import version as _version, PackageNotFoundError
+except ImportError:  # Python < 3.8
+    from importlib_metadata import version as _version, PackageNotFoundError
 
-# obtain version information from the version.cfg file
-cp = RawConfigParser(dict(version='', date='', commit='', timestamp=0))
-_version_cfg = os.path.join(os.path.dirname(__file__), 'version.cfg')
-if not cp.read(_version_cfg):
-    from warnings import warn
-    warn('Package metadata not found, execute "./setup.py egg_info".')
+try:
+    __version__ = _version('diffpy.mpdf')
+except PackageNotFoundError:
+    __version__ = '0+unknown'
 
-__version__ = cp.get('DEFAULT', 'version')
-__date__ = cp.get('DEFAULT', 'date')
-__gitsha__ = cp.get('DEFAULT', 'commit')
-__timestamp__ = cp.getint('DEFAULT', 'timestamp')
-
-del cp
+__date__ = ''
+__gitsha__ = ''
+__timestamp__ = 0
 
 # End of file

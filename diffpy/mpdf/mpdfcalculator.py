@@ -16,12 +16,32 @@
 """class to perform mPDF calculations"""
 
 import copy
+import warnings
+from collections import namedtuple
 import numpy as np
+from diffpy.mpdf._guard import AttributeGuard
 import matplotlib.pyplot as plt
-from scipy.signal import convolve, fftconvolve
-from diffpy.mpdf.magutils import calculatemPDF, calculateDr, estimate_effective_xi
+from diffpy.mpdf.magutils import calculatemPDF, calculateDr, terminate_mpdf
 
-class MPDFcalculator:
+# Result of MPDFcalculator.calc(both=True). It unpacks like the plain tuple
+# returned before:  r, fr, dr = mc.calc(both=True)
+MPDFResult = namedtuple('MPDFResult', ['r', 'normalized', 'unnormalized'])
+
+
+def _on_grid(rcalc, y, rout, rstep):
+    """Return y (given on rcalc = rstep*k, k = 0, 1, ...) at the points rout.
+
+    Points commensurate with rstep are taken exactly; any other grid is
+    linearly interpolated.
+    """
+    k = rout / rstep
+    ki = np.round(k).astype(int)
+    if (np.all(np.abs(k - ki) < 1e-6) and ki.min() >= 0
+            and ki.max() < len(y)):
+        return y[ki]
+    return np.interp(rout, rcalc, y)
+
+class MPDFcalculator(AttributeGuard):
     """Create an MPDFcalculator object to help calculate mPDF functions.
 
     This class is loosely modelled after the PDFcalculator class in diffpy.
@@ -50,7 +70,8 @@ class MPDFcalculator:
         rstep (float): step size for r-grid of calculated mPDF.
         ordScale (float): overall scale factor for the mPDF function f(r).
         paraScale (float): scale factor for the paramagnetic part of the
-            unnormalized mPDF function D(r).
+            unnormalized mPDF d(r). It has no effect on the normalized mPDF
+            f(r), so it must be fixed (not refined) in fits to f(r) or G(r).
         rmintr (float): minimum value of r for the Fourier transform of the
             magnetic form factor required for unnormalized mPDF.
         rmaxtr (float): maximum value of r for the Fourier transform of the
@@ -73,8 +94,11 @@ class MPDFcalculator:
         else:
             self.magstruc = magstruc
             if magstruc.rmaxAtoms < rmax:
-                print('Warning: Your structure may not be big enough for your')
-                print('desired calculation range.')
+                warnings.warn('MagStructure.rmaxAtoms ({0}) is smaller than rmax '
+                              '({1}); the structure may not be big enough for '
+                              'the calculation range.'.format(magstruc.rmaxAtoms,
+                                                              rmax),
+                              UserWarning, stacklevel=2)
         self.extendedrmin = extendedrmin
         self.extendedrmax = extendedrmax
         self.qdamp = qdamp
@@ -96,16 +120,24 @@ class MPDFcalculator:
             self.qgrid = np.array([0])
         else:
             self.qgrid = qgrid
+        self._guard_on = True
 
     def __repr__(self):
+        info = ('MPDFcalculator(rmin={0}, rmax={1}, rstep={2}, qmin={3}, '
+                'qmax={4}, qdamp={5}, ordScale={6}, paraScale={7})'.format(
+                    self.rmin, self.rmax, self.rstep, self.qmin, self.qmax,
+                    self.qdamp, self.ordScale, self.paraScale))
         if self.label == '':
-            return 'MPDFcalculator() object'
+            return info
         else:
-            return self.label+': MPDFcalculator() object'
+            return self.label + ': ' + info
 
     def calc(self, normalized=True, both=False, correlationMethod='simple',
-             linearTermMethod='exact'):
+             linearTermMethod='exact', r=None):
         """Calculate the magnetic PDF.
+
+        The result is given on the grid rgrid() = rmin + k*rstep, k = 0..n,
+        ending at the last point <= rmax, or on the grid r if one is given.
 
         Args:
             normalized (boolean): indicates whether or not the normalized mPDF
@@ -119,7 +151,7 @@ class MPDFcalculator:
                         correlation length; more accurate (especially for very
                         short correlation lengths) but slower (especially if
                         rmax is beyond ~30 A)
-                'auto'; simple method is chosen if xi <= 5 A, full otherwise
+                'auto'; full method is chosen if xi <= 5 A, simple otherwise
                 Note that any other option will be converted to 'simple'
             linearTermMethod (string): determines how the calculation will
                 handle the linear term present for magnetic structures with a net
@@ -135,14 +167,38 @@ class MPDFcalculator:
                     This should only be used in the case of an anisotropic
                     correlation length.
                 Note that any other option will be converted to 'exact'.
+            r (numpy array): optional r grid (e.g. the r values of the data)
+                on which to return the mPDF. The calculation is done on a grid
+                of spacing rstep and taken exactly at points that are
+                multiples of rstep; other points are linearly interpolated, so
+                rstep should be fine compared with the peak widths.
         Returns: numpy array giving the r grid of the calculation, as well as
-            one or both of the mPDF quantities.
+            one or both of the mPDF quantities. With both=True this is an
+            MPDFResult namedtuple (r, normalized, unnormalized).
         """
-        peakWidth = np.sqrt(self.magstruc.Uiso)
+        if not hasattr(self.magstruc, 'atoms'):
+            raise ValueError('MPDFcalculator.magstruc must be set to a '
+                             'MagStructure before calling calc().')
+        # MagStructure.Uiso is the isotropic displacement parameter of each
+        # magnetic ion, as in the atomic PDF; a pair of independently
+        # vibrating ions has a distance spread sigma^2 = 2 Uiso.
+        peakWidth = np.sqrt(2.0 * self.magstruc.Uiso)
         if correlationMethod not in ['simple', 'full', 'auto']:
+            warnings.warn('Unknown correlationMethod {0!r}; using '
+                          "'simple'.".format(correlationMethod), UserWarning,
+                          stacklevel=2)
             correlationMethod = 'simple'  # convert non-standard inputs to simple
         if linearTermMethod not in ['exact', 'autoslope', 'fullauto']:
-            linearTermMethod = 'exact'  # convert non-standard inputs to simple
+            warnings.warn('Unknown linearTermMethod {0!r}; using '
+                          "'exact'.".format(linearTermMethod), UserWarning,
+                          stacklevel=2)
+            linearTermMethod = 'exact'  # convert non-standard inputs to exact
+        if r is None:
+            rout = self.rgrid()
+        else:
+            rout = np.asarray(r, dtype=float)
+        rmincalc = rout.min()
+        rmaxcalc = rout.max()
         dampingMat = self.magstruc.dampingMat
         xi = self.magstruc.corrLength
         if correlationMethod == 'auto':  # convert to full or simple
@@ -152,16 +208,18 @@ class MPDFcalculator:
                 correlationMethod = 'simple'
 
         if type(dampingMat) == np.ndarray and correlationMethod != 'full':
-            print("Warning: correlationMethod should be set to 'full' when using")
-            print("the damping matrix instead of a scalar correlation length.")
+            warnings.warn("correlationMethod should be 'full' when the damping "
+                          "matrix is used instead of a scalar correlation "
+                          "length.", UserWarning, stacklevel=2)
         if type(dampingMat) != np.ndarray and linearTermMethod == 'fullauto':
-            print("Warning: 'fullauto' should only be used with an anisotropic")
-            print("correlation length as encoded in the damping matrix.")
+            warnings.warn("linearTermMethod='fullauto' should only be used with "
+                          "an anisotropic correlation length (damping "
+                          "matrix).", UserWarning, stacklevel=2)
         if (xi==0) and (type(dampingMat) != np.ndarray):
             calcIdxs = self.magstruc.calcIdxs
             rcalc, frcalc = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,
                                           self.magstruc.gfactors, calcIdxs,
-                                          self.rstep, self.rmin, self.rmax,
+                                          self.rstep, rmincalc, rmaxcalc,
                                           peakWidth, self.qmin, self.qmax,
                                           self.qdamp, self.extendedrmin,
                                           self.extendedrmax, self.ordScale,
@@ -170,30 +228,31 @@ class MPDFcalculator:
                                           linearTermMethod, False, self.qwindow,
                                           self.qgrid)
         elif correlationMethod == 'full':  # change magnitudes of the spins
-            originalSpins = 1.0*self.magstruc.spins
             for i, currentIdx in enumerate(self.magstruc.calcIdxs):
-                self.magstruc.spins = self.magstruc.generateScaledSpins(currentIdx)
-                rcalc, frtemp = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,
+                scaledSpins = self.magstruc.generateScaledSpins(currentIdx)
+                rcalc, frtemp = calculatemPDF(self.magstruc.atoms, scaledSpins,
                                               self.magstruc.gfactors, [currentIdx],
-                                              self.rstep, self.rmin, self.rmax,
+                                              self.rstep, rmincalc, rmaxcalc,
                                               peakWidth, self.qmin, self.qmax,
                                               self.qdamp, self.extendedrmin,
                                               self.extendedrmax, self.ordScale,
                                               self.magstruc.K1, self.magstruc.rho0,
                                               self.magstruc.netMag, xi,
                                               linearTermMethod, False, self.qwindow,
-                                              self.qgrid)
+                                              self.qgrid, terminate=False)
                 if i==0:
                     frcalc = 1.0*frtemp
                 else:
                     frcalc += frtemp
-                self.magstruc.spins = 1.0*originalSpins
             frcalc /= len(self.magstruc.calcIdxs)
+            # the termination is linear: apply it once, to the average
+            rcalc, frcalc = terminate_mpdf(rcalc, frcalc, self.qmin, self.qmax,
+                                           self.qwindow, self.qgrid)
         else:  # simple method: apply exponential envelope
             calcIdxs = self.magstruc.calcIdxs
             rcalc, frcalc = calculatemPDF(self.magstruc.atoms, self.magstruc.spins,
                                           self.magstruc.gfactors, calcIdxs,
-                                          self.rstep, self.rmin, self.rmax,
+                                          self.rstep, rmincalc, rmaxcalc,
                                           peakWidth, self.qmin, self.qmax,
                                           self.qdamp, self.extendedrmin,
                                           self.extendedrmax, self.ordScale,
@@ -201,25 +260,19 @@ class MPDFcalculator:
                                           self.magstruc.netMag, xi,
                                           linearTermMethod, True, self.qwindow,
                                           self.qgrid)
-        # create a mask to put the calculation on the desired grid
-        mask = np.logical_and(rcalc > self.rmin - 0.5*self.rstep,
-                              rcalc < self.rmax + 0.5*self.rstep)
+        # put the calculation on the output grid
+        fout = _on_grid(rcalc, frcalc, rout, self.rstep)
         if normalized and not both:
-            return rcalc[mask], frcalc[mask]
-        elif not normalized and not both:
-            Drcalc = calculateDr(rcalc, frcalc, self.magstruc.ffqgrid,
-                                 self.magstruc.ff, self.paraScale, self.rmintr,
-                                 self.rmaxtr, self.rstep, self.qmin, self.qmax,
-                                 self.magstruc.K1, self.magstruc.K2,
-                                 self.qwindow, self.qgrid)
-            return rcalc[mask], Drcalc[mask]
-        else:
-            Drcalc = calculateDr(rcalc, frcalc, self.magstruc.ffqgrid,
-                                 self.magstruc.ff, self.paraScale, self.rmintr,
-                                 self.rmaxtr, self.rstep, self.qmin, self.qmax,
-                                 self.magstruc.K1, self.magstruc.K2,
-                                 self.qwindow, self.qgrid)
-            return rcalc[mask], frcalc[mask], Drcalc[mask]
+            return rout, fout
+        Drcalc = calculateDr(rcalc, frcalc, self.magstruc.ffqgrid,
+                             self.magstruc.ff, self.paraScale, self.rmintr,
+                             self.rmaxtr, self.rstep, self.qmin, self.qmax,
+                             self.magstruc.K1, self.magstruc.K2,
+                             self.qwindow, self.qgrid)
+        Dout = _on_grid(rcalc, Drcalc, rout, self.rstep)
+        if not both:
+            return rout, Dout
+        return MPDFResult(rout, fout, Dout)
 
     def plot(self, normalized=True, both=False, scaled=True,
              correlationMethod='simple', linearTermMethod='exact'):
@@ -237,7 +290,7 @@ class MPDFcalculator:
                         correlation length; more accurate (especially for very
                         short correlation lengths) but slower (especially if
                         rmax is beyond ~30 A)
-                'auto'; simple method is chosen if xi <= 5 A, full otherwise
+                'auto'; full method is chosen if xi <= 5 A, simple otherwise
                 Note that any other option will be converted to 'simple'
             linearTermMethod (string): determines how the calculation will
                 handle the linear term present for magnetic structures with a net
@@ -331,11 +384,10 @@ class MPDFcalculator:
             print('All checks passed. No obvious problems found.\n')
 
     def rgrid(self):
-        """Return the current r grid of the mPDF calculator."""
-        r = np.arange(0,self.rmax+10,self.rstep)        
-        mask = np.logical_and(r > self.rmin - 0.5*self.rstep,
-                              r < self.rmax + 0.5*self.rstep)
-        return r[mask]
+        """Return the r grid of the mPDF calculator: rmin + k*rstep for
+        k = 0..n, where rmin + n*rstep is the last point <= rmax."""
+        n = int(np.floor((self.rmax - self.rmin) / self.rstep + 1e-6))
+        return self.rmin + self.rstep * np.arange(n + 1)
 
     def copy(self):
         """Return a deep copy of the MPDFcalculator object."""

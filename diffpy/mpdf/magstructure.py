@@ -18,7 +18,9 @@
 
 import copy
 import random
+import warnings
 import numpy as np
+from diffpy.mpdf._guard import AttributeGuard
 from diffpy.srreal.bondcalculator import BondCalculator
 from diffpy.mpdf.magutils import generateAtomsXYZ, generateFromUnitCell, \
     generateSpinsXYZ, getFFparams, jCalc, spinsFromAtoms, atomsFromSpins, \
@@ -30,7 +32,7 @@ GAMMA = 1.913
 # classical electron radius in units of 10^-14 m so square is in barns
 r_0 = 0.281794
 
-class MagSpecies:
+class MagSpecies(AttributeGuard):
     """Store information for a single species of magnetic atom.
 
 
@@ -72,6 +74,12 @@ class MagSpecies:
             vectors for the magnetic structure in r.l.u.,
             e.g. np.array([[0.5, 0.5, 0.5]])
         S (float): Spin angular momentum quantum number in units of hbar.
+            Default 0.5. S (with L and J) sets the g-factor and the
+            normalization constants K1, K2; it does NOT set the length of the
+            spin vectors. The spins are generated from basisvecs, so the
+            length of the basis vectors is the spin size used in the mPDF
+            (e.g. basisvecs=[[0, 0, 2.5]] for S = 5/2). Use
+            normalize_basisvecs=True to rescale the spins to length S.
         L (float): Orbital angular momentum quantum number in units of hbar.
         J (float): Total angular momentum quantum number in units of hbar.
         gS (float): spin component of the Lande g-factor (g = gS+gL).
@@ -91,6 +99,11 @@ class MagSpecies:
         ffqgrid (numpy array): grid of momentum transfer values used for
             calculating the magnetic form factor.
         ff (numpy array): magnetic form factor.
+        normalize_basisvecs (boolean): If True, makeSpins() rescales the
+            generated spins so that their mean length equals S. Default False
+            (the length of the basis vectors is used as given). If S is given
+            explicitly and the spin length differs from it by more than 5%,
+            makeSpins() warns.
         useDiffpyStruc (boolean): True if atoms/spins to be generated from
             a diffpy structure object; False if a user-provided unit cell is
             to be used. Note that there may be some problems with user-
@@ -115,11 +128,15 @@ class MagSpecies:
             this MagSpecies. Default is 1.
     """
     def __init__(self, struc=None, label=None, strucIdxs=None, atoms=None, spins=None,
-                 calcIdxs=[0], rmaxAtoms=30.0, avgmom=None, basisvecs=None, kvecs=None, S=0.5,
+                 calcIdxs=[0], rmaxAtoms=30.0, avgmom=None, basisvecs=None, kvecs=None, S=None,
                  L=0.0, J=None, gS=None, gL=None, g=None, j2type=None, ffparamkey=None,
                  ffqgrid=None, ff=None, useDiffpyStruc=True, latVecs=None,
                  atomBasis=None, spinBasis=None, origin=None, verbose=False,
-                 useOcc=False, occ=None):
+                 useOcc=False, occ=None, normalize_basisvecs=False):
+        # whether S was given by the user (used to check the spin length)
+        self._S_given = S is not None
+        if S is None:
+            S = 0.5
         if label is None:
             hex_string = '0123456789abcdef'
             token = ''.join([random.choice(hex_string) for i in range(8)])
@@ -195,7 +212,7 @@ class MagSpecies:
         if latVecs is None:
             self.latVecs = np.array([[4., 0, 0], [0, 4., 0], [0, 0, 4.]])
         else:
-            self.ff = latVecs
+            self.latVecs = latVecs
         if atomBasis is None:
             self.atomBasis = np.array([[0, 0, 0]])
         else:
@@ -214,6 +231,8 @@ class MagSpecies:
             self.occ = 1.0
         else:
             self.occ = occ
+        self.normalize_basisvecs = normalize_basisvecs
+        self._guard_on = True
 
     def __repr__(self):
         if self.label == '':
@@ -244,6 +263,7 @@ class MagSpecies:
         if self.useDiffpyStruc:
             self.spins = generateSpinsXYZ(self.struc, self.atoms, self.kvecs, self.basisvecs, 
                                           self.origin, self.avgmom)
+            self._check_spin_length()
             if self.useOcc:
                 self.spins *= self.occ
         else:
@@ -251,11 +271,31 @@ class MagSpecies:
             print('the spins are generated from the makeAtoms() method.')
             print('Please call that method if you have not already.')
 
+    def _check_spin_length(self):
+        """Rescale the spins to length S (normalize_basisvecs) or warn if
+        their length differs from an explicitly given S."""
+        if len(self.spins) == 0:
+            return
+        meanlength = np.mean(np.linalg.norm(self.spins, axis=1))
+        if meanlength == 0:
+            return
+        if self.normalize_basisvecs:
+            self.spins = self.spins * (self.S / meanlength)
+        elif self._S_given and abs(meanlength - self.S) > 0.05 * self.S:
+            warnings.warn(
+                'MagSpecies {0!r}: the spin vectors have mean length {1:.3g} '
+                'but S = {2:.3g}. The length of the basis vectors (not S) sets '
+                'the spin size in the mPDF; S only enters the g-factor and the '
+                'normalization constants. If the basis vectors only give '
+                'directions, use normalize_basisvecs=True.'
+                .format(self.label, meanlength, self.S), UserWarning,
+                stacklevel=3)
+
     def makeFF(self):
         """Generate the magnetic form factor.
         """
         # g = self.gS+self.gL # move this up to initialization of MagSpecies
-        if getFFparams(self.ffparamkey) != ['none']:
+        if self.ffparamkey is not None and getFFparams(self.ffparamkey) != ['none']:
             if self.j2type == 'RE':
                 self.ff = (jCalc(self.ffqgrid, getFFparams(self.ffparamkey))+
                            self.gL/self.g * jCalc(self.ffqgrid, getFFparams(self.ffparamkey), j2=True))
@@ -263,11 +303,15 @@ class MagSpecies:
                 self.ff = (jCalc(self.ffqgrid, getFFparams(self.ffparamkey))+
                            (self.g-2)/self.g * jCalc(self.ffqgrid, getFFparams(self.ffparamkey), j2=True))
             else:
-                print("j2type argument must be either 'RE' or 'TM'. Using generic magnetic form factor.")
+                warnings.warn("j2type must be 'RE' or 'TM'; using a generic "
+                              "magnetic form factor.", UserWarning, stacklevel=2)
                 self.ff = jCalc(self.ffqgrid)
 
         else:
-            print('Using generic magnetic form factor.')
+            if self.ffparamkey is not None:
+                warnings.warn('Using a generic magnetic form factor for '
+                              'MagSpecies {0!r}.'.format(self.label),
+                              UserWarning, stacklevel=2)
             self.ff = jCalc(self.ffqgrid)
 
     def spinsFromAtoms(self,positions,fractional=True,returnIdxs=False):
@@ -380,7 +424,7 @@ class MagSpecies:
         """
         return copy.deepcopy(self)
 
-class MagStructure:
+class MagStructure(AttributeGuard):
     """Build on the diffpy.Structure class to include magnetic attributes.
 
     This class takes a diffpy.Structure object and packages additional info
@@ -417,6 +461,12 @@ class MagStructure:
         K2 (float): another constant used for calculating Dr.
         fractions (python dictionary): Dictionary providing the fraction of
             spins in the magnetic structure corresponding to each species.
+        Uiso (float): isotropic atomic displacement parameter of the magnetic
+            ions in A^2, in the same convention as the atomic PDF (e.g. the
+            refined Uiso of the magnetic ion). The mPDF peak of a pair then
+            has a Gaussian width sigma = sqrt(2 Uiso). Default 0.005.
+            (Before version 1.1.0 the width was sqrt(Uiso), so Uiso values
+            from older fits should be halved to give the same peak width.)
         verbose (boolean): If True, will print messages relating to the structure.
             Useful for troubleshooting. Default is False.
         calcIdxs (python list): list giving the indices of the atoms array
@@ -442,7 +492,7 @@ class MagStructure:
 
     def __init__(self, struc=None, species=None, atoms=None, spins=None,
                  gfactors=None, rmaxAtoms=30.0, avgmom=None, ffqgrid=None, ff=None,
-                 label='', K1=None, K2=None, fractions=None, Uiso=0.01,
+                 label='', K1=None, K2=None, fractions=None, Uiso=0.005,
                  calcIdxs=None, corrLength=0.0, dampingMat=0.0, verbose=False,
                  netMag=0, rho0=0, magneticAtomRatio=0, atomic_struc=None,
                  transform=''):
@@ -506,6 +556,7 @@ class MagStructure:
         self.rho0 = rho0
         self.netMag = netMag
         self.magneticAtomRatio = magneticAtomRatio
+        self._guard_on = True
 
     def __repr__(self):
         if self.label == '':
@@ -514,7 +565,7 @@ class MagStructure:
             return self.label+': MagStructure() object'
 
     def makeSpecies(self, label, strucIdxs=None, atoms=None, spins=None,
-                    basisvecs=None, kvecs=None, S=0.5, L=0.0, J=None, gS=None,
+                    basisvecs=None, kvecs=None, S=None, L=0.0, J=None, gS=None,
                     gL=None, g=None, j2type=None, ffparamkey=None,ffqgrid=None,
                     ff=None, occ=None):
         """Create a MagSpecies object and add it to the species dictionary.
@@ -561,10 +612,14 @@ class MagStructure:
         if not duplicate:
             if ffqgrid is None:
                 ffqgrid = np.arange(0, 10.0, 0.01)
-            self.species[label] = MagSpecies(self.struc, label, strucIdxs, atoms, spins,
-                                             self.rmaxAtoms, basisvecs, kvecs, S, L,
-                                             J, gS, gL, g, j2type, ffparamkey, ffqgrid, ff,
-                                             self.verbose, occ)
+            self.species[label] = MagSpecies(struc=self.struc, label=label,
+                                             strucIdxs=strucIdxs, atoms=atoms,
+                                             spins=spins, rmaxAtoms=self.rmaxAtoms,
+                                             basisvecs=basisvecs, kvecs=kvecs,
+                                             S=S, L=L, J=J, gS=gS, gL=gL, g=g,
+                                             j2type=j2type, ffparamkey=ffparamkey,
+                                             ffqgrid=ffqgrid, ff=ff,
+                                             verbose=self.verbose, occ=occ)
             # update the list of fractions
             totatoms = 0.0
             for key in self.species:
@@ -590,7 +645,7 @@ class MagStructure:
         tempS = np.array([[0, 0, 0]])
         for key in self.species:
             na = self.species[key].atoms.shape[0]
-            ns = self.species[key].atoms.shape[0]
+            ns = self.species[key].spins.shape[0]
             if (na > 0) and (na == ns):            
                 tempA = np.concatenate((tempA, self.species[key].atoms))
                 tempS = np.concatenate((tempS, self.species[key].spins))
@@ -700,7 +755,7 @@ class MagStructure:
         temp = np.array([2.0])
         for key in self.species:
             temp = np.concatenate((temp,
-                                   (self.species[key].gS+self.species[key].gL)*np.ones(self.species[key].spins.shape[0])))
+                                   self.species[key].g*np.ones(self.species[key].spins.shape[0])))
         self.gfactors = temp[1:]
 
     def makeFractions(self):
@@ -974,7 +1029,7 @@ class MagStructure:
             xi = self.corrLength
             if xi != 0.0:
                 distanceVecs = self.atoms - self.atoms[originIdx]
-                distances = np.apply_along_axis(np.linalg.norm, 1, distanceVecs)
+                distances = np.linalg.norm(distanceVecs, axis=1)
                 rescale = np.exp(-distances/xi)[:,np.newaxis] 
                 scaledSpins *= rescale 
         else:
@@ -983,17 +1038,23 @@ class MagStructure:
             if dampingMat.shape == (3, 3):
                 if np.allclose(dampingMat, dampingMat.T, rtol=1e-5, atol=1e-8):
                     distanceVecs = self.atoms - self.atoms[originIdx]
-                    distances = np.apply_along_axis(np.linalg.norm, 1, distanceVecs)
-                    distanceVecsN = distanceVecs/np.apply_along_axis(np.linalg.norm,1,distanceVecs)[:,np.newaxis]
+                    distances = np.linalg.norm(distanceVecs, axis=1)
+                    # unit vectors; the origin (distance 0) gets a dummy
+                    # length of 1 to avoid 0/0, and xi is reset there below
+                    safe = np.where(distances > 0, distances, 1.0)
+                    distanceVecsN = distanceVecs / safe[:, np.newaxis]
                     mult1 = np.tensordot(dampingMat, distanceVecsN, axes=(0,1)).T
-                    xi = 1.0/np.sqrt(np.apply_along_axis(np.sum, 1, distanceVecsN*mult1))
-                    xi[originIdx] = 1.0 # avoid divide-by-zero problem
+                    quad = np.sum(distanceVecsN * mult1, axis=1)
+                    quad[distances == 0] = 1.0  # origin: avoid 1/sqrt(0)
+                    xi = 1.0 / np.sqrt(quad)
                     rescale = np.exp(-distances/xi)[:,np.newaxis] 
                     scaledSpins *= rescale                     
                 else:
-                    print('Damping matrix is not symmetric. Spins will not be modified.')
+                    warnings.warn('Damping matrix is not symmetric. Spins will '
+                                  'not be modified.', UserWarning, stacklevel=2)
             else:
-                print('Damping matrix is not a 3x3 matrix. Spins will not be modified.')
+                warnings.warn('Damping matrix is not a 3x3 matrix. Spins will '
+                              'not be modified.', UserWarning, stacklevel=2)
 
         return scaledSpins
 
@@ -1031,10 +1092,10 @@ class MagStructure:
         Sets the calculated number equal to self.magneticAtomRatio.
 
         """
-        occ = self.struc.occupancy
-        totalOcc = occ.sum()
-        numMagAtoms = 0
         if self.struc != []:
+            occ = self.struc.occupancy
+            totalOcc = occ.sum()
+            numMagAtoms = 0
             for key in self.species:
                 strucIdxs = self.species[key].strucIdxs
                 numMagAtoms += occ[strucIdxs].sum()
@@ -1067,7 +1128,7 @@ class MagStructure:
             netMag = np.array([0.0,0.0,0.0])
             if self.struc != []:
                 for key in self.species:
-                    g = self.species[key].gS + self.species[key].gL
+                    g = self.species[key].g
                     mag = g * np.linalg.norm(self.species[key].spins[0]) # assumes constant magnitude of spins
                     mags.append(mag)
                     weight = np.sum(self.struc.occupancy[self.species[key].strucIdxs])

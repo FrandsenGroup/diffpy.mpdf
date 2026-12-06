@@ -17,15 +17,157 @@
 """functions to facilitate mPDF analysis."""
 
 import copy
+import hashlib
 import re
+import warnings
+from collections import OrderedDict
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import least_squares
 from diffpy.srreal.bondcalculator import BondCalculator
 from diffpy.srreal.pdfcalculator import PDFCalculator
 from scipy.signal import convolve, fftconvolve, correlate
-from scipy.optimize import least_squares
 import periodictable as pt
+
+# np.trapz is deprecated in numpy 2 in favor of np.trapezoid (numpy >= 2.0)
+_trapezoid = getattr(np, 'trapezoid', None) or np.trapz
+
+
+def _digest(a):
+    """Hash of an array's exact contents (for caching)."""
+    if a is None:
+        return None
+    a = np.ascontiguousarray(a, dtype=float)
+    return (a.shape, hashlib.blake2b(a.tobytes(), digest_size=16).hexdigest())
+
+
+class _LRUCache:
+    """A small least-recently-used cache for intermediate results that are
+    recomputed with identical inputs at every step of a fit."""
+
+    def __init__(self, maxsize=16):
+        self.maxsize = maxsize
+        self.data = OrderedDict()
+
+    def get(self, key):
+        if key in self.data:
+            self.data.move_to_end(key)
+            return self.data[key]
+        return None
+
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        while len(self.data) > self.maxsize:
+            self.data.popitem(last=False)
+
+
+_ff_cache = _LRUCache()
+_para_cache = _LRUCache()
+_geom_cache = _LRUCache(maxsize=4)
+_kernel_cache = _LRUCache(maxsize=8)
+# at most this many pairs are kept per cached structure (~56 MB)
+_GEOM_CACHE_MAXPAIRS = 1000000
+
+
+def _pair_geometry(xyz, origins, rstep, nbins):
+    """Geometry of the pairs (origin, j) that fall on the r grid.
+
+    Returns arrays (o, j, xh, dinv3, ibin) for all pairs, concatenated over
+    the origins in the given order: o and j are atom indices, xh the unit
+    vectors from o to j, dinv3 the inverse cube of the distances and ibin the
+    histogram bin, using the bins of the grid rstep*arange(nbins). The
+    geometry of each origin is cached, keyed on the exact atom positions, so
+    that a fit that changes only the spins does not recompute it.
+    """
+    xyz = np.asarray(xyz, dtype=float)
+    key = (_digest(xyz), float(rstep), int(nbins))
+    store = _geom_cache.get(key)
+    if store is None:
+        store = {}
+        _geom_cache.put(key, store)
+    # histogram bins centered on the grid points, as np.histogram would use
+    edges = rstep * (np.arange(nbins + 1) - 0.5)
+    parts = []
+    for o in origins:
+        o = int(o)
+        if o not in store:
+            dxyz = xyz - xyz[o]
+            d = np.sqrt(np.einsum('ij,ij->i', dxyz, dxyz))
+            ibin = np.searchsorted(edges, d, side='right') - 1
+            ibin[d == edges[-1]] = nbins - 1  # last edge is inclusive
+            # coincident atoms (d = 0) have no defined direction; skip them
+            keep = np.nonzero((ibin >= 0) & (ibin < nbins) & (d > 0))[0]
+            dk = d[keep]
+            entry = (keep, dxyz[keep] / dk[:, None], dk ** -3.0, ibin[keep])
+            if sum(len(e[0]) for e in store.values()) + len(keep) \
+                    <= _GEOM_CACHE_MAXPAIRS:
+                store[o] = entry
+        else:
+            entry = store[o]
+        parts.append((o,) + entry)
+    o = np.concatenate([np.full(len(p[1]), p[0]) for p in parts])
+    j = np.concatenate([p[1] for p in parts])
+    xh = np.concatenate([p[2] for p in parts])
+    dinv3 = np.concatenate([p[3] for p in parts])
+    ibin = np.concatenate([p[4] for p in parts])
+    return o, j, xh, dinv3, ibin
+
+
+def _termination_kernel(rstep, nk, qmin, qmax, qwindow, qgrid):
+    """r-space kernel of the Q-space termination (or window) on the grid
+    rstep*arange(-nk, nk+1), or None if no termination is applied."""
+    useWindow = qgrid is not None and len(qgrid) > 1
+    if not useWindow and not (qmin >= 0 and qmax > qmin):
+        return None
+    key = (float(rstep), int(nk), float(qmin), float(qmax),
+           _digest(qwindow) if useWindow else None,
+           _digest(qgrid) if useWindow else None)
+    kern = _kernel_cache.get(key)
+    if kern is None:
+        if useWindow:
+            kmax = nk * rstep
+            rk, kern = fourierTransform(qgrid, qwindow, rmin=-kmax, rmax=kmax,
+                                        rstep=rstep)
+            # fourierTransform carries a factor sqrt(2/pi); K(r) needs 1/pi
+            kern = (rk, np.real(kern) / np.sqrt(2.0 * np.pi))
+        else:
+            rk = rstep * np.arange(-nk, nk + 1)
+            kern = (rk, (qmax / np.pi) * np.sinc(qmax * rk / np.pi)
+                    - (qmin / np.pi) * np.sinc(qmin * rk / np.pi))
+        _kernel_cache.put(key, kern)
+    return kern
+
+
+def terminate_mpdf(r, fr, qmin=0.0, qmax=-1.0, qwindow=None, qgrid=None):
+    """Apply the Q-space termination (or window) of the data to an mPDF.
+
+    Convolves f(r) with K(r) = (1/pi) int W(q) cos(qr) dq, where W(q) is 1
+    for qmin <= q <= qmax (or the window function qwindow given on qgrid).
+    f(r) is extended to negative r as an odd function, as implied by the sine
+    Fourier transform relating the mPDF to the scattering (see cv_odd).
+
+    Args:
+        r (numpy array): uniform r grid starting at r = 0.
+        fr (numpy array): the mPDF on r.
+        qmin, qmax (float): Q range of the data; no termination unless
+            qmin >= 0 and qmax > qmin.
+        qwindow, qgrid (numpy arrays): window function and its Q grid; used
+            instead of qmin and qmax if given.
+
+    Returns: numpy arrays r and the terminated mPDF.
+    """
+    r = np.asarray(r, dtype=float)
+    rstep = r[1] - r[0]
+    # The kernel must cover +-2R, where the odd extension spans [-R, R]. The
+    # kernel K(r) is already correctly scaled, so it must NOT be renormalized
+    # by its integral: that integral equals W(0), which is zero whenever
+    # qmin > 0 (or the window vanishes at q = 0).
+    kern = _termination_kernel(rstep, 2 * (len(r) - 1), qmin, qmax, qwindow,
+                               qgrid)
+    if kern is None:
+        return r, fr
+    return cv_odd(r, fr, kern[0], kern[1])
 
 # neutron magnetic moment in nuclear magnetons
 GAMMA = 1.913
@@ -134,9 +276,10 @@ def generateSpinsXYZ(struc, atoms=np.array([[]]), kvecs=np.array([[0, 0, 0]]),
     spins = np.real(cspins)
 
     if np.abs(np.imag(cspins)).max() > 0.0001:
-        print((np.abs(np.imag(cspins)).max()))
-        print('Warning: basis vectors resulted in complex spins.')
-        print('Imaginary parts have been discarded.')
+        warnings.warn('The basis vectors resulted in complex spins (largest '
+                      'imaginary part {0:.3g}); the imaginary parts have been '
+                      'discarded.'.format(np.abs(np.imag(cspins)).max()),
+                      UserWarning, stacklevel=2)
 
     return spins
 
@@ -310,7 +453,8 @@ def getFFparams(name, j2=False):
         try:
             return j0dict[name]
         except KeyError:
-            print('No magnetic form factor found for that element/ion.')
+            warnings.warn('No magnetic form factor found for {0!r}.'.format(name),
+                          UserWarning, stacklevel=2)
             return ['none']
     else:
         j2dict = {'Am2': [3.5237, 15.9545, 2.2855, 5.1946, -0.0142, 0.5853, 0.0033],
@@ -412,7 +556,8 @@ def getFFparams(name, j2=False):
         try:
             return j2dict[name]
         except KeyError:
-            print('No magnetic form factor found for that element/ion.')
+            warnings.warn('No magnetic form factor found for {0!r}.'.format(name),
+                          UserWarning, stacklevel=2)
             return ['none']
 
 
@@ -459,7 +604,7 @@ def spinsFromAtoms(magstruc, positions, fractional=True, returnIdxs=False):
         print('The following atomic positions do not correspond to a spin:')
         for bad in badlist:
             if fractional:
-                bad = magstruc.struc.lattice.fractional(pos)
+                bad = magstruc.struc.lattice.fractional(bad)
             print(bad)
     if not returnIdxs:
         return spins
@@ -669,16 +814,20 @@ def cv(x1, y1, x2, y2, align=False, normalize=False):
     """
     dx = x1[1] - x1[0]
     ycv = dx * convolve(y1, y2, 'full')
-    xcv = np.linspace(x1[0] + x2[0], x1[-1] + x2[-1], len(ycv))
+    # the full convolution lives on x1[0] + x2[0] + k*dx; build it by index
+    # (not linspace) so that it is exactly commensurate with x1
+    xcv = x1[0] + x2[0] + dx * np.arange(len(ycv))
     if align: # align output with the x1 and y1 input grids
-        lb = x1[0] - 0.5 * dx
-        ub = x1[-1] + 0.5 * dx
-        mask = np.logical_and(xcv > lb, xcv < ub)
-        ycv = ycv[mask]
-        xcv = xcv[mask]
+        i0 = int(np.round(-x2[0] / dx))
+        out = np.zeros(len(x1), dtype=ycv.dtype)
+        lo, hi = max(i0, 0), min(i0 + len(x1), len(ycv))
+        if hi > lo:
+            out[lo - i0:hi - i0] = ycv[lo:hi]
+        ycv = out
+        xcv = np.array(x1, dtype=float, copy=True)
     if normalize: # normalize y1 to its original scale
         try:
-            ycv /= np.trapz(y2, x2)
+            ycv /= _trapezoid(y2, x2)
         except AttributeError: # flexibility for different numpy versions
             ycv /= np.trapezoid(y2, x2)
     return xcv, ycv
@@ -712,10 +861,7 @@ def cv_odd(r, fr, rk, kernel):
     fodd = np.concatenate((-fr[:0:-1], fr))
     fodd[len(fr) - 1] = 0.0  # an odd function vanishes at r = 0
     rcv, frcv = cv(rodd, fodd, rk, kernel, align=True, normalize=False)
-    keep = rcv > -0.5 * dr
-    if keep.sum() == len(r):
-        return r, frcv[keep]  # return the input grid exactly
-    return rcv[keep], frcv[keep]
+    return r, frcv[len(fr) - 1:]  # the r >= 0 half, on the input grid exactly
 
 
 def fourierTransform(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # requires even q-grid
@@ -739,6 +885,14 @@ def fourierTransform(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # requires even q-
         r (numpy array): independent variable grid for transformed quantity
 
         fr (numpy array): Fourier transform of fq (complex)
+
+    Normalization: fr(r) = sqrt(2/pi) * int_0^qmax fq(q) exp(i q r) dq, so its
+    real part is sqrt(2/pi) times the cosine transform and its imaginary part
+    sqrt(2/pi) times the sine transform. The same factor applies to
+    cosTransform, sinTransform and the *DirectIntegration variants. Hence
+      - mPDF:  f(r) = (2/pi) int F(q) sin(qr) dq = sqrt(2/pi) * sinTransform;
+      - real-space kernel of a Q window W(q),
+        K(r) = (1/pi) int W(q) cos(qr) dq = cosTransform / sqrt(2 pi).
     """
     lostep = int(np.ceil((rmin - 1e-8) / rstep))
     histep = int(np.floor((rmax + 1e-8) / rstep)) + 1
@@ -824,6 +978,49 @@ def sinTransform(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # requires even q-grid
     return r, fr
 
 
+def _trapezoid_weights(x):
+    """Weights w such that sum(w * y) is the trapezoid integral of y over x."""
+    x = np.asarray(x, dtype=float)
+    w = np.zeros_like(x)
+    if len(x) > 1:
+        dx = np.diff(x)
+        w[:-1] += 0.5 * dx
+        w[1:] += 0.5 * dx
+    return w
+
+
+def _direct_trig_transform(q, fq, r, kind, block=128):
+    """sum_j w_j fq_j trig(r_i q_j) for a uniform r grid (trapezoid rule in q).
+
+    The trig functions are evaluated only at the first r of each block of
+    `block` points and on one table of offsets; the rest follows from the
+    angle-addition formulas, which turns the work into matrix-vector
+    products. This is exact up to rounding and avoids building the full
+    len(r) x len(q) matrix (which needs ~0.5 GB for a typical pattern).
+    """
+    q = np.asarray(q, dtype=float)
+    g = np.asarray(fq, dtype=float) * _trapezoid_weights(q)
+    r = np.asarray(r, dtype=float)
+    out = np.empty(len(r))
+    if len(r) == 0:
+        return out
+    dr = r[1] - r[0] if len(r) > 1 else 0.0
+    nb = min(block, len(r))
+    offs = dr * np.arange(nb)
+    sin_off = np.sin(np.outer(offs, q))  # (nb, nq)
+    cos_off = np.cos(np.outer(offs, q))
+    for i0 in range(0, len(r), nb):
+        n = min(nb, len(r) - i0)
+        a = r[i0] * q
+        gs = g * np.sin(a)
+        gc = g * np.cos(a)
+        if kind == 'sin':  # sin(a + b) = sin a cos b + cos a sin b
+            out[i0:i0 + n] = cos_off[:n] @ gs + sin_off[:n] @ gc
+        else:              # cos(a + b) = cos a cos b - sin a sin b
+            out[i0:i0 + n] = cos_off[:n] @ gc - sin_off[:n] @ gs
+    return out
+
+
 def cosTransformDirectIntegration(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # does not require even q-grid
     """Compute the cosine Fourier transform of a function.
 
@@ -848,12 +1045,7 @@ def cosTransformDirectIntegration(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # doe
     lostep = int(np.ceil((rmin - 1e-8) / rstep))
     histep = int(np.floor((rmax + 1e-8) / rstep)) + 1
     r = np.arange(lostep, histep) * rstep
-    qrmat = np.outer(r, q)
-    integrand = fq * np.cos(qrmat)
-    try:
-        fr = np.sqrt(2.0 / np.pi) * np.trapz(integrand, q)
-    except AttributeError: # flexibility for different numpy versions
-        fr = np.sqrt(2.0 / np.pi) * np.trapezoid(integrand, q)
+    fr = np.sqrt(2.0 / np.pi) * _direct_trig_transform(q, fq, r, 'cos')
     return r, fr
 
 
@@ -881,12 +1073,7 @@ def sinTransformDirectIntegration(q, fq, rmin=0.0, rmax=50.0, rstep=0.1):  # doe
     lostep = int(np.ceil((rmin - 1e-8) / rstep))
     histep = int(np.floor((rmax + 1e-8) / rstep)) + 1
     r = np.arange(lostep, histep) * rstep
-    qrmat = np.outer(r, q)
-    integrand = fq * np.sin(qrmat)
-    try:
-        fr = np.sqrt(2.0 / np.pi) * np.trapz(integrand, q)
-    except AttributeError: # flexibility for different numpy versions
-        fr = np.sqrt(2.0 / np.pi) * np.trapezoid(integrand, q)
+    fr = np.sqrt(2.0 / np.pi) * _direct_trig_transform(q, fq, r, 'sin')
     return r, fr
 
 
@@ -942,7 +1129,7 @@ def optimizedSubtraction(rhigh, dhigh, rlow, dlow, p0=[0.999, 0.1], print_output
         s = np.exp(-rs ** 2 / 2.0 / sig ** 2)
         xsmooth, ysmooth = cv(x, y, rs, s)
         try:
-            ysmooth /= np.trapz(s, rs)
+            ysmooth /= _trapezoid(s, rs)
         except AttributeError: # flexibility for different numpy versions
             ysmooth /= np.trapezoid(s, rs)
         msk = np.logical_and(xsmooth > (x.min() - 0.5 * dr), xsmooth < (x.max() + 0.5 * dr))
@@ -1142,7 +1329,7 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
                   K1=0.66667 * (GAMMA * r_0 / 2.0) ** 2 * 2.0 ** 2 * 0.5 * (0.5 + 1),
                   rho0=0, netMag=0, corrLength=0, linearTermMethod='exact',
                   applyEnvelope=False, qwindow=np.array([0]),
-                  qgrid=np.array([0])):
+                  qgrid=np.array([0]), terminate=True):
     """Calculate the normalized mPDF.
 
     At minimum, this module requires input lists of atomic positions and spins.
@@ -1209,71 +1396,63 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
             prior to Fourier transformation. Not used by default.
         qgrid (numpy array): Q-space grid on which the window function is
             defined.
+        terminate (boolean): if False, the termination (qmin, qmax or the
+            window function) is not applied; apply it later with
+            terminate_mpdf, e.g. once to an average of several calculations.
     Returns: numpy arrays for r and the mPDF fr, on the extended grid.
         """
     # check if g-factors have been provided
+    gfactors = np.atleast_1d(np.asarray(gfactors, dtype=float))
     if sxyz.shape[0] != gfactors.shape[0]:
         gfactors = 2.0 * np.ones(sxyz.shape[0])
-    # calculate s1, s2
-    r = np.arange(rmin - extendedrmin, rmax + extendedrmax + rstep, rstep)
-    r = np.round(r, decimals=6)
-    # don't calculate for negative r
-    if r[0] < 0:
-        startIdx = np.argmin(np.abs(r))
-        if r[startIdx] < 0:
-            startIdx += 1
-        r = r[startIdx:]
-    rbin = np.concatenate([r - rstep / 2, [r[-1] + rstep / 2]])
-
-    s1 = np.zeros(len(r))
-    s2 = np.zeros(len(r))
+    # Calculation grid: integer multiples of rstep from r = 0 to beyond rmax.
+    # Starting at r = 0 (rather than rmin - extendedrmin) puts r = 0 on the
+    # grid, which the odd extension of f(r) in the termination and
+    # form-factor convolutions needs, and keeps every point commensurate with
+    # rstep, so that the requested output grid can be cut out exactly.
+    # extendedrmin is no longer needed and is kept for compatibility only.
+    nmax = int(np.ceil((rmax + extendedrmax) / rstep - 1e-6))
+    r = rstep * np.arange(nmax + 1)
 
     if type(calcIdxs) is str:
         if calcIdxs == 'all':
             calcIdxs = np.arange(len(xyz))
 
-    for uu in calcIdxs:
-        ri = xyz[uu]
-        rj = xyz
-        si = sxyz[uu]
-        sj = sxyz
-        gi = gfactors[uu]
-        gj = gfactors
-
-        dxyz = rj - ri
-        d2xyz = np.sum((dxyz) ** 2, axis=1).reshape(dxyz.shape[0], 1)
-        d1xyz = np.sqrt(d2xyz)
-        d1xyz[uu] = 1e-6  ### avoid divide by zero problem
-        d1xyzr = d1xyz.ravel()
-
-        xh = dxyz / d1xyz
-        yh = si - xh * np.sum(si * xh, axis=1).reshape(dxyz.shape[0], 1)
-        yh_dis = np.sum(yh ** 2, axis=1)
-        yh_ind = np.nonzero(np.abs(yh_dis) < 1e-10)
-        yh[yh_ind] = [0, 0, 0]
-        yh_dis[yh_ind] = 1e-6  ### avoid divide by zero problem
-
-        aij = np.sum(si * yh, axis=1) * np.sum(sj * yh, axis=1) / yh_dis
-        aij[uu] = 0
-        bij = 2 * np.sum(si * xh, axis=1) * np.sum(sj * xh, axis=1) - aij
-
-        w2 = bij / d1xyzr ** 3
-
-        d1xyzr[uu] = 0.0
-        s1 += np.histogram(d1xyzr, bins=rbin, weights=gi * gj * aij)[0]
-        s2 += np.histogram(d1xyzr, bins=rbin, weights=gi * gj * w2)[0]
+    # Pair sums. With the unit vector x from atom i to atom j,
+    #   A_ij = s_i.s_j - (s_i.x)(s_j.x)  (transverse spin components),
+    #   B_ij = 2 (s_i.x)(s_j.x) - A_ij;
+    # A_ij/r is histogrammed into s1, B_ij/r^3 into s2. The pair geometry
+    # depends only on the positions and is cached (see _pair_geometry).
+    sxyz = np.asarray(sxyz, dtype=float)
+    o, j, xh, dinv3, ibin = _pair_geometry(xyz, calcIdxs, rstep, len(r))
+    si = sxyz[o]
+    sj = sxyz[j]
+    a = np.einsum('ij,ij->i', si, xh)
+    b = np.einsum('ij,ij->i', sj, xh)
+    sisi = np.einsum('ij,ij->i', si, si)
+    sisj = np.einsum('ij,ij->i', si, sj)
+    # spins along the pair axis have no transverse part
+    aij = np.where(sisi - a * a < 1e-10, 0.0, sisj - a * b)
+    bij = 2 * a * b - aij
+    gg = gfactors[o] * gfactors[j]
+    s1 = np.bincount(ibin, weights=gg * aij, minlength=len(r)).astype(float)
+    s2 = np.bincount(ibin, weights=gg * bij * dinv3, minlength=len(r))
 
     # apply Gaussian shape function
-    if psigma != None:
-        x = np.arange(-3, 3, rstep)
+    if (psigma is not None) and (psigma > 0):
+        halfwidth = max(3.0, 6.0 * psigma)  # kernel must cover the Gaussian tails
+        m = int(np.ceil(halfwidth / rstep))
+        x = rstep * np.arange(-m, m + 1)  # symmetric, odd length, centered at 0
         y = np.exp(-x ** 2 / psigma ** 2 / 2) * (1 / np.sqrt(2 * np.pi) / psigma)
 
+        n = len(s1)
         s1[0] = 0
-        s1 = fftconvolve(s1, y)
-        s1 = s1[int(len(x) / 2): int(-len(x) / 2 + 1)]
-
-        s2 = fftconvolve(s2, y) * rstep
-        s2 = s2[int(len(x) / 2): int(-len(x) / 2 + 1)]
+        s1 = fftconvolve(s1, y)[m:m + n]
+        s2 = fftconvolve(s2, y)[m:m + n] * rstep
+    else:
+        # no broadening: turn the histogram of delta functions into a density
+        s1[0] = 0
+        s1 = s1 / rstep
 
     ss2 = np.cumsum(s2)
 
@@ -1318,29 +1497,11 @@ def calculatemPDF(xyz, sxyz, gfactors=np.array([2.0]), calcIdxs=np.array([0]),
 
     ### apply the scale factor and qdamp
     fr *= orderedScale * np.exp((-1.0 * (qdamp * r) ** 2) / 2)
-    # Do the convolution with the termination function if qmin/qmax or a window
-    # function have been given. The kernel K(r) = (1/pi) int W(q) cos(qr) dq is
-    # already correctly scaled, so it must NOT be renormalized by its integral:
-    # that integral equals W(0), which is zero whenever qmin > 0 (or the window
-    # vanishes at q = 0), and dividing by it gives an arbitrary scale and sign.
-    # f(r) is extended to negative r as an odd function, as implied by the sine
-    # Fourier transform relating the mPDF to the scattering (see cv_odd). The
-    # odd extension spans [-R, R] with R = r[-1], so the kernel must extend to
-    # +-2R for the convolution to be complete everywhere on [0, R].
-    kmax = 2.0 * r[-1]
-    if qmin >= 0 and qmax > qmin and len(qgrid) == 1: # no window function
-        rth = np.arange(-kmax, kmax + rstep, rstep)
-        th = (qmax/np.pi) * np.sinc(qmax * rth / np.pi) - (qmin / np.pi) * np.sinc(qmin * rth / np.pi)
-        rcv, frcv = cv_odd(r, fr, rth, th)
-    elif len(qgrid) > 1: # use the window function
-        rFT, windowFT = fourierTransform(qgrid, qwindow, rmin=-kmax, rmax=kmax, rstep=rstep)
-        # fourierTransform carries a factor sqrt(2/pi); K(r) needs 1/pi
-        windowFT = np.real(windowFT) / np.sqrt(2.0 * np.pi)
-        rcv, frcv = cv_odd(r, fr, rFT, windowFT)
-    else:
-        rcv, frcv = r, fr
-
-    return rcv, frcv
+    # Convolve with the termination function if qmin/qmax or a window
+    # function have been given.
+    if not terminate:
+        return r, fr
+    return terminate_mpdf(r, fr, qmin, qmax, qwindow, qgrid)
 
 
 def calculateDr(r, fr, q, ff, paraScale=1.0, rmintr=-5.0, rmaxtr=5.0,
@@ -1386,14 +1547,40 @@ def calculateDr(r, fr, q, ff, paraScale=1.0, rmintr=-5.0, rmaxtr=5.0,
         K1 = 0.66667 * (GAMMA * r_0 / 2.0) ** 2 * 2.0 ** 2 * 0.5 * (0.5 + 1)
     if K2 is None:
         K2 = K1
-    rsr, sr = cosTransform(q, ff, rmintr, rmaxtr, drtr)
-    #### Double-check whether or not I should normalize sr!
-    # norm = np.trapz(sr,rsr)
-    # sr /= norm
-    # sr = np.sqrt(np.pi/2.0)*sr ### I don't think we should multiply by sqrt(pi/2)
-    rSr, Sr = cv(rsr, sr, rsr, sr)
+    # S(r), the self-convolution of the Fourier transform of the form factor,
+    # depends only on the form factor and the grid, so it is cached.
+    ffkey = (_digest(q), _digest(ff), float(rmintr), float(rmaxtr), float(drtr))
+    cached = _ff_cache.get(ffkey)
+    if cached is None:
+        rsr, sr = cosTransform(q, ff, rmintr, rmaxtr, drtr)
+        cached = cv(rsr, sr, rsr, sr)
+        _ff_cache.put(ffkey, cached)
+    rSr, Sr = cached
     rDr, Dr = cv_odd(r, K1 / (2.0 * np.pi) * fr, rSr, Sr)  # f(r) is odd in r
-    para = -K2 / np.pi * np.gradient(Sr, rSr[1] - rSr[0])  ### paramagnetic term in d(r)
+    # make sure para and Dr match up in shape
+    dr = r[2] - r[1]
+    goodslice = np.logical_and(rDr >= r.min() - 0.5 * dr, rDr <= r.max() + 0.5 * dr)
+    Dr = Dr[goodslice]
+    # The paramagnetic term, per unit K2, on the output grid is also cached:
+    # it depends only on S(r), the termination and the r grid.
+    useWindow = qgrid is not None and len(qgrid) > 1
+    parakey = ffkey + (float(qmin), float(qmax),
+                       _digest(qgrid) if useWindow else None,
+                       _digest(qwindow) if useWindow else None,
+                       float(r[0]), len(r), float(dr), Dr.shape[0])
+    paraunit = _para_cache.get(parakey)
+    if paraunit is None:
+        paraunit = _paramagnetic_term(r, rSr, Sr, qmin, qmax, qwindow, qgrid,
+                                      Dr.shape[0])
+        _para_cache.put(parakey, paraunit)
+    Dr += paraScale * K2 * paraunit
+    return Dr
+
+
+def _paramagnetic_term(r, rSr, Sr, qmin, qmax, qwindow, qgrid, n):
+    """Paramagnetic (self-scattering) term of d(r) per unit K2, terminated
+    like the data, on the first n points of the grid r."""
+    para = -1.0 / np.pi * np.gradient(Sr, rSr[1] - rSr[0])  ### paramagnetic term in d(r)
     rpara, para = rSr, para
     # Apply the same Q-space termination (or window) to the paramagnetic term
     # as to the data; the f(r) part is already terminated in calculatemPDF.
@@ -1411,20 +1598,16 @@ def calculateDr(r, fr, q, ff, paraScale=1.0, rmintr=-5.0, rmaxtr=5.0,
             rk, kern = fourierTransform(qgrid, qwindow, rmin=-kmax, rmax=kmax, rstep=dp)
             kern = np.real(kern) / np.sqrt(2.0 * np.pi)
         else:
-            rk = np.arange(-kmax, kmax + dp, dp)
+            rk = dp * np.arange(-2 * nR, 2 * nR + 1)
             kern = (qmax / np.pi) * np.sinc(qmax * rk / np.pi) - (qmin / np.pi) * np.sinc(qmin * rk / np.pi)
         rpara, para = cv(rext, pext, rk, kern, align=True, normalize=False)
-    # make sure para and Dr match up in shape
     dr = r[2] - r[1]
-    goodslice = np.logical_and(rDr >= r.min() - 0.5 * dr, rDr <= r.max() + 0.5 * dr)
-    Dr = Dr[goodslice]
     para = para[rpara >= r.min() - 0.5 * dr]
-    if para.shape[0] < Dr.shape[0]:
-        para = np.concatenate((para, np.zeros(Dr.shape[0] - para.shape[0])))
+    if para.shape[0] < n:
+        para = np.concatenate((para, np.zeros(n - para.shape[0])))
     else:
-        para = para[:Dr.shape[0]]
-    Dr += paraScale * para
-    return Dr
+        para = para[:n]
+    return para
 
 
 def calculateMagScatt(r, fr, qmin=0.0, qmax=20.0, qstep=0.01, quantity='sq'):
@@ -1442,17 +1625,22 @@ def calculateMagScatt(r, fr, qmin=0.0, qmax=20.0, qstep=0.01, quantity='sq'):
             provide the unnormalized mPDF.
     Returns: q-grid and associated magnetic scattering.
     """
+    # f(r) = (2/pi) int F(Q) sin(Qr) dQ  <=>  F(Q) = int f(r) sin(Qr) dr.
+    # sinTransform carries a factor sqrt(2/pi), which is removed here (it
+    # made S(Q) - 1 and I(Q) too small by a factor 0.80 before 1.1.0).
     if quantity == 'sq':
         q, fq = sinTransform(r, fr, qmin, qmax, qstep)
-        sq = 1.0 * fq
-        sq[1:] = fq[1:] / q[1:] + 1
-        sq[0] = 0.0
+        fq = fq * np.sqrt(np.pi / 2.0)
+        sq = np.zeros_like(fq)
+        nz = q > 0
+        sq[nz] = fq[nz] / q[nz] + 1
         return q, sq
     elif quantity == 'iq':
         q, iqq = sinTransform(r, fr, qmin, qmax, qstep)
-        iq = 1.0 * iqq
-        iq[1:] = iq[1:] / q[1:]
-        iq[0] = 0.0
+        iqq = iqq * np.sqrt(np.pi / 2.0)
+        iq = np.zeros_like(iqq)
+        nz = q > 0
+        iq[nz] = iqq[nz] / q[nz]
         return q, iq
     else:
         print('Please specify a valid magnetic scattering type (sq or iq).')
@@ -1482,8 +1670,10 @@ def calculate_ordered_moment(mc,nucScale,returnUncertainty=False,inputUnc=[]):
     ns = mstr.magneticAtomRatio # fraction of total atoms that are magnetic
     bAvg = calculateAvgB(struc) # average nuclear scattering length in fm
     bAvg /= 10.0 # convert to units of 10^-14 m
-    g = mstr.gfactors[0] # g factor for the magnetic structrue
-    vectorMag = np.linalg.norm(mstr.spins[0]) # magnitude of spin vectors used in calculation
+    # same g and spin magnitude as calculate_ordered_scale, so that the two
+    # functions are inverses of each other
+    g = np.mean(mstr.gfactors) # g factor for the magnetic structure
+    vectorMag = calculate_avg_spin_magnitude(mstr) # magnitude of spin vectors used in calculation
     m = g * np.sqrt(mc.ordScale * bAvg**2 / (nucScale * ns)) * vectorMag
     if mstr.corrLength != 0:
         # find correlation length and nearest neighbor distance
@@ -1492,9 +1682,10 @@ def calculate_ordered_moment(mc,nucScale,returnUncertainty=False,inputUnc=[]):
         m *= np.exp(-rNN / 2.0 / xi)
     if returnUncertainty:
         d_mscl, d_nscl, d_xi = inputUnc
-        # partial derivatives for error estimation
-        dmdmscl = bAvg/np.sqrt(nucScale*ns*mc.ordScale)
-        dmdnscl = -bAvg*np.sqrt(mc.ordScale/(ns*nucScale**3))
+        # partial derivatives of m = g |S| b sqrt(ordScale/(nucScale ns))
+        # * exp(-rNN/(2 xi)) for error propagation
+        dmdmscl = m / (2.0 * mc.ordScale)
+        dmdnscl = -m / (2.0 * nucScale)
         if mstr.corrLength != 0:
             dmdxi = rNN*m/(2*xi**2)
         else:
@@ -1607,7 +1798,7 @@ def generate_damping_matrix(e1, e2, e3, xi1, xi2, xi3):
     dampingMat = np.matmul(np.matmul(m1, m2), m3)
     return dampingMat
 
-def estimate_effective_xi(dampingMat, N=1000):
+def estimate_effective_xi(dampingMat, N=1000, seed=None):
     """
     Estimate the effective correlation length for a given damping matrix. 
     
@@ -1622,6 +1813,8 @@ def estimate_effective_xi(dampingMat, N=1000):
         dampingMat (numpy array): 3x3 damping matrix corresponding to a
             (potentially) anisotropic correlation length.
         N (int): number of random directions to average over. Default is 1000.
+        seed (int or numpy Generator): seed for the random directions. Give a
+            fixed value for reproducible results (e.g. inside a fit).
         
     Returns: estimated effective correlation length.
     """
@@ -1629,8 +1822,9 @@ def estimate_effective_xi(dampingMat, N=1000):
     ev = np.linalg.eig(dampingMat)[0]
     dampingMat = np.array([[ev[0],0,0],[0,ev[1],0],[0,0,ev[2]]])
     # generate uniform sampling of direction
-    ths = np.arccos(np.random.uniform(-1, 1, size=N))
-    phis = np.random.uniform(-np.pi, np.pi, size=N)
+    rng = np.random.default_rng(seed)
+    ths = np.arccos(rng.uniform(-1, 1, size=N))
+    phis = rng.uniform(-np.pi, np.pi, size=N)
     x = np.sin(ths)*np.cos(phis)
     y = np.sin(ths)*np.sin(phis)
     z = np.cos(ths)
@@ -1651,8 +1845,8 @@ def gauss(grid,s=0.5):
         grid (array): the 3D spatial coordinates for the gaussian kernel
         s (float): The standard deviation for the gaussian kernel
     """
-    g = lambda point: 1/(s*np.sqrt((2*np.pi*s)**3))*np.exp(-1/2*(np.linalg.norm(point)/s)**2)
-    return np.apply_along_axis(g,3,grid)
+    r2 = np.sum(np.asarray(grid)**2, axis=-1)
+    return np.exp(-0.5*r2/s**2) / ((2*np.pi)**1.5 * s**3)
 
 def vec_ac(a1,a2,delta,corr_mode="same"):
     """Correlate two 3D vector fields
@@ -1691,8 +1885,11 @@ def ups(grid):
     Args:
         grid (array): the spatial grid over which the kernel is to be defined
     """
-    g = lambda point: [0,0,0] if np.abs(np.linalg.norm(point)) <1e-6 else  point/np.linalg.norm(point)**4
-    return np.apply_along_axis(g,3,grid)
+    grid = np.asarray(grid, dtype=float)
+    norm = np.linalg.norm(grid, axis=-1, keepdims=True)
+    # r_vec / |r|^4, set to zero at the origin
+    safe = np.where(norm < 1e-6, 1.0, norm)
+    return np.where(norm < 1e-6, 0.0, grid / safe ** 4)
     
 def calculate_g_factors(S, L, J):
     """A function to calculate the Lande g factor and the spin and orbital

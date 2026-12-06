@@ -30,23 +30,15 @@ def testsuite():
     '''Build a unit tests suite for the diffpy.mpdf package.
     Return a unittest.TestSuite object.
     '''
+    # Discover every test*.py module in this directory. (The previous
+    # implementation imported modules with exec() inside a function, which
+    # does not bind the name in Python 3, so no tests were ever run.)
+    import os
     import unittest
-    modulenames = '''
-        diffpy.mpdf.tests.testbasicmpdf
-        diffpy.mpdf.tests.testmpdffromcif
-        diffpy.mpdf.tests.testmpdffromselfcreated
-        diffpy.mpdf.tests.testformfactor
-        diffpy.mpdf.tests.testgetdiffdata
-        diffpy.mpdf.tests.testspinsatoms
-        diffpy.mpdf.tests.testtermination
-    '''.split()
-    suite = unittest.TestSuite()
-    loader = unittest.defaultTestLoader
-    mobj = None
-    for mname in modulenames:
-        exec ('import %s as mobj' % mname)
-        suite.addTests(loader.loadTestsFromModule(mobj))
-    return suite
+    here = os.path.dirname(os.path.abspath(__file__))
+    top = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    return unittest.defaultTestLoader.discover(here, pattern='test*.py',
+                                               top_level_dir=top)
 
 
 def test():

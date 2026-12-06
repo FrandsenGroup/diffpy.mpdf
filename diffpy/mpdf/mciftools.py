@@ -33,7 +33,7 @@ from numpy.linalg import det, inv, norm
 from diffpy.mpdf.simpleparser import SimpleParser
 
 
-def create_from_mcif(mcif, ffparamkey=None, rmaxAtoms=20, S=0.5, L=0.0,
+def create_from_mcif(mcif, ffparamkey=None, rmaxAtoms=20, S=None, L=0.0,
                      J=None, gS=None, gL=None, g=None, j2type=None, occ=None):
     """
     Creates a MagStructure object from an MCIF file.
@@ -49,6 +49,8 @@ def create_from_mcif(mcif, ffparamkey=None, rmaxAtoms=20, S=0.5, L=0.0,
         rmaxAtoms (float): radius to which magnetic atoms should be generated.
             Default is 20 Angstroms.
         S (float): Spin angular momentum quantum number in units of hbar.
+            Default 0.5. The spin vectors are the moments in the mcif divided
+            by g, independent of S.
         L (float): Orbital angular momentum quantum number in units of hbar.
         J (float): Total angular momentum quantum number in units of hbar.
         gS (float): spin component of the Lande g-factor (g = gS+gL).
@@ -260,6 +262,8 @@ def create_from_mcif(mcif, ffparamkey=None, rmaxAtoms=20, S=0.5, L=0.0,
 
 
     # Determine Lande g factor to convert the moment size (stored in mcif) to momentum size
+    if S is None:
+        S = 0.5
     if J is None:
         J = S + L
     if gS is None:
@@ -290,6 +294,9 @@ def create_from_mcif(mcif, ffparamkey=None, rmaxAtoms=20, S=0.5, L=0.0,
         new_mspec.basisvecs /= g # convert to angular momentum rather than magnetic moment
         new_mspec.avgmom = np.array(all_mom[idx]) if incomm else np.array([0, 0, 0])
         new_mspec.avgmom = np.array(new_mspec.avgmom) / g
+        # the spin length comes from the mcif moments, so do not compare it
+        # with S
+        new_mspec._S_given = False
 
         mstruc.loadSpecies(new_mspec)
 
