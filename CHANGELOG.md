@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0 (2026-12-05)
 
 ### Changed results (read before upgrading)
 - **r grid.** `MPDFcalculator.calc` now returns the mPDF exactly on
